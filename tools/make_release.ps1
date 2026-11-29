@@ -4,6 +4,7 @@
 #   release\AsurasWrathRecomp-<version>.zip.sha256.txt
 # Contents:
 #   asura.exe, asura_setup.exe       the recomp and its setup, stamped with the version and commit (host\version.h)
+#   asura_launcher.exe               settings (the Options overlay's, plus the language) and Play, before the game (host\launcher.cpp)
 #   avcodec/avutil/swresample DLLs   FFmpeg (LGPL), the XMA audio decoder
 #   msvcp140/vcruntime140 DLLs       the Visual C++ runtime, deployed beside the exes (allowed by Microsoft's redistribution terms)
 #   asura_d3dcompiler_47.dll         the Windows SDK's redistributable HLSL compiler (Redist\D3D\x64), renamed so Wine/Proton loads it
@@ -55,7 +56,7 @@ if (Test-Path $Out) {
     if (Test-Path "$Out\licenses") { Remove-Item -Recurse -Force "$Out\licenses" }
 } else { New-Item -ItemType Directory -Force $Out | Out-Null }
 
-Copy-Item "$build\asura.exe", "$build\asura_setup.exe" $Out
+Copy-Item "$build\asura.exe", "$build\asura_setup.exe", "$build\asura_launcher.exe" $Out
 Copy-Item "$build\avcodec-*.dll", "$build\avutil-*.dll", "$build\swresample-*.dll" $Out
 if (-not (Test-Path "$build\asura_d3dcompiler_47.dll")) { throw "host\build\asura_d3dcompiler_47.dll is missing (the build copies it from the Windows SDK's Redist\D3D\x64)" }
 Copy-Item "$build\asura_d3dcompiler_47.dll" $Out
@@ -103,14 +104,17 @@ Setup
      - Episode 11.5, Episode 15.5, Lost Episode 1, Lost Episode 2   optional
    Each file is checked against the known SHA-256: green is good, red is missing or a different version.
    OK unpacks them into this folder.
-3. Start asura.exe. The first start reads the game files and compiles shaders for a few minutes,
+3. Start asura_launcher.exe: choose the language and settings, then Play. (asura.exe starts the game
+   directly with the settings last chosen.) The first start reads the game files and compiles shaders for a few minutes,
    with a progress screen. Later starts go straight in (a new version compiles once more).
 
 Run asura_setup.exe again at any time to add DLC.
 
 Playing
-  - Options (resolution, frame rate, Story Mode, vsync, button labels...): press Back/View on the pad
-    or F1 on the title screen.
+  - Options (resolution, frame rate, Story Mode, vsync, button labels...): in asura_launcher.exe, or press
+    Back/View on the pad or F1 on the title screen.
+  - Language: chosen in asura_launcher.exe. English or Japanese with their own voices, or French, German,
+    Italian or Spanish text and subtitles over the English voices, as far as your copy of the game has them.
   - Alt+Enter or F11 switches between a window and full screen.
   - To quit, close the window (or Alt+F4); there is no Exit option in the game's menus.
 
@@ -137,8 +141,9 @@ What to try
   2. The first start: the "Compiling shaders" screen should reach 100% and the game should start.
      Roughly how long did it take?
   3. Play as far as you like. Episodes 1-3 are the best start; the DLC episodes if you have them.
-  4. Options (Back/View or F1 on the title screen): Internal Resolution, Frame Rate 30/60, Vsync,
-     full screen (Alt+Enter), Story Mode, Button Labels. Does each change do what it says?
+  4. Options (asura_launcher.exe, or Back/View or F1 on the title screen): Internal Resolution, Frame Rate
+     30/60, Vsync, full screen (Alt+Enter), Story Mode, Button Labels. Does each change do what it says?
+     Language (launcher): do menus, subtitles and voices come up in the language you chose?
   5. Saving and loading: quit and continue later. Does your progress come back?
   6. Performance: turn on Show FPS in Options. Where does it drop below 30 (or 60)?
 

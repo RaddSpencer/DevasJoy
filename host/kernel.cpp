@@ -1085,11 +1085,12 @@ static void XexLoadImageHeaders_(PPCContext& ctx, uint8_t*) {
 }
 
 // ======================================================================== misc system
+int settings_xlanguage();   // options.cpp
 static void ExGetXConfigSetting_(PPCContext& ctx, uint8_t*) {
     uint16_t cat = (uint16_t)ctx.r3.u32, setting = (uint16_t)ctx.r4.u32;
     uint32_t buf = ctx.r5.u32, bufSize = ctx.r6.u32, req = ctx.r7.u32;
     uint32_t value = 0, size = 4;
-    if (cat == 3 && setting == 9) value = 1;                  // language: English
+    if (cat == 3 && setting == 9) value = (uint32_t)settings_xlanguage();   // language: the launcher / asura.ini choice (options.cpp)
     else if (cat == 3 && setting == 10) value = 0;            // video flags
     else if (cat == 3 && setting == 0x11) value = 0x00010001; // AV region
     else if (cat == 2 && setting == 2) { value = 0x40; size = 2; }   // game region

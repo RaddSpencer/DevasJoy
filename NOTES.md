@@ -675,3 +675,37 @@ Checked on Windows:
 
 The few `internal error: argument pulled into unrelated predicate` refusals were there with System32's compiler too (logs from 2026-11-16 and 11-22): an fxc bug on those shaders, not caused by this change.
 The README and BETA_TESTING texts now tell Proton/Wine players to log with `ASURA_LOG=1` (Steam launch options `ASURA_LOG=1 %command%`). Still unconfirmed on the tester's device.
+
+### Language setting and launcher (2026-11-29)
+**Languages on the World disc.** `BCGame\CookedXbox360` holds:
+- English (INT) and Japanese (JPN) in full: 505 per-level `_LOC_` packages each (voices and text).
+- French, German, Italian and Spanish (FRA, DEU, ITA, ESN) as text only: `BCGame_LOC`, `Startup_LOC` and `Coalesced_<suffix>.bin`. They play over the English voices.
+- Movies have per-language copies too (`00_AutoSave_Xenon_FRA.bik`, ...).
+
+**How the game picks.** It asks `XGetLanguage` and `ExGetXConfigSetting(3, 9)`. Both used to answer 1 (English); now both answer `settings_xlanguage()` (options.cpp). The choice comes from:
+- `ASURA_LANGUAGE=<name>` set by hand, or
+- asura.ini `language = auto|english|japanese|french|german|italian|spanish`.
+
+It is resolved against the player's files: a language whose `Coalesced_<suffix>.bin` is missing falls back to English. `auto` follows the Windows display language when the game has it. Read once, so a change applies at the next start. The log line is `[options] language ...`.
+
+**Checked:**
+- French: the title reads "APPUYEZ SUR START", and the game opened `Coalesced_FRA.bin`, `BCGame_LOC_FRA.xxx`, `Startup_LOC_FRA.xxx` and `00_AutoSave_Xenon_FRA.bik`.
+- Japanese: the game opened the JPN versions of the same files, but the title still reads "PRESS START" (presumably as on the Japanese console).
+- Not yet checked in a played scene: Japanese voices and subtitles.
+
+**asura.ini schema.** It now lives in `host/settings_ini.h`, header-only. Both the overlay and the launcher use it, so they read and write the same keys. The file header now says it is written by both.
+
+**asura_launcher.exe** (`host/launcher.cpp`) is a small Win32 window, built and shipped next to asura_setup.exe. It shows:
+- Every overlay setting: internal and output resolution, frame rate, vsync, gamma, anti-aliasing, texture filtering, button labels, Show FPS, Skip splash screens, Invincibility and Automatic QTEs.
+- Language, listing only the languages present, with a note on voices and text.
+- "Record a log", which adds `--log`.
+
+Each change is saved to asura.ini at once. Buttons:
+- Play saves the settings, starts asura.exe, and closes the launcher.
+- Set up / Add DLC runs asura_setup.exe and looks at the files again when it closes.
+- Open folder opens the data folder.
+
+Play is disabled until `private\image.bin` and `private\default_patched.xex` exist (asura.exe's own check). asura.exe still starts on its own, with the settings last saved.
+
+Checked: it opens on the user's ini without writing it. Choosing French, PlayStation labels and Automatic QTEs off changed exactly those keys. Play with "Record a log" started `asura.exe --log` with the shipped compiler and the language logged.
+The overlay has no Language row yet: the language is chosen in the launcher or in asura.ini.

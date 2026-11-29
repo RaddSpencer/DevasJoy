@@ -718,7 +718,8 @@ uint32_t g_executionInfoGuest = 0;   // main.cpp: the XEX execution info header 
 static void XamGetExecutionId_(PPCContext& ctx, uint8_t*) { if (ctx.r3.u32) wr32(ctx.r3.u32, g_executionInfoGuest); ctx.r3.u64 = 0; }
 static void XamGetSystemVersion_(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = 0x20096B00; }
 static void XGetAVPack_(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = 6; }
-static void XGetLanguage_(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = 1; }
+int settings_xlanguage();   // options.cpp: the launcher / asura.ini choice
+static void XGetLanguage_(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = (uint64_t)settings_xlanguage(); }
 static void XGetGameRegion_(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = 0xFFFF; }
 // XGetVideoMode(XVIDEO_MODE*)
 static void XGetVideoMode_(PPCContext& ctx, uint8_t*) {

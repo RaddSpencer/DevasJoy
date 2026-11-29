@@ -18,11 +18,13 @@
 //   pulldown = 0: presented as soon as ready with tearing allowed (ASURA_VRR=1), for G-Sync / FreeSync displays; without one the
 //              picture tears. 1: 2:3 pulldown as on DVD players: frames held for 3 and 2 refreshes of a 60 Hz display in turn (vsync,
 //              no tearing, film judder; ASURA_PULLDOWN=1; xenos.cpp works out the cadence for other refresh rates).
+//   language = auto | english | japanese | french | german | italian | spanish (settings_ini.h), read at launch: settings_xlanguage().
 // Story Mode (uescript.cpp), each piece its own setting, applied at once; the Story Mode row turns both on or off together:
 //   invincible = 0 or 1: the player takes no damage (ASURA_INVINCIBLE=1 by hand).
 //   qteskip    = 0 or 1: QTEs succeed by themselves with no prompt (ASURA_QTESKIP=1 by hand). BURST prompts stay with the player.
 #define NOMINMAX
 #include "paths.h"
+#include "settings_ini.h"
 #include <windows.h>
 #include <xinput.h>
 #pragma comment(lib, "xinput.lib")
@@ -51,64 +53,12 @@ bool story_invincible();
 bool story_qteskip();
 
 namespace {
-struct Settings { int resscale = 0; int vsync = 0; int gamma = 100; int showfps = 0; int fps = 30; int pulldown = 0; int invincible = 0; int qteskip = 0; int aa = 0; int texfilter = 0; int buttons = 0; int outres = 0; int skipintro = 0; };
+using asura_ini::Settings;
 Settings g_saved;                                 // what asura.ini holds
 bool g_envRes = false, g_envVsync = false, g_envFps = false, g_envVblank = false, g_envVrr = false, g_envPulldown = false;   // the variable came from the ini (a restart drops it), not from the user
 int g_runFps = 30, g_runPulldown = 0, g_runVrr = 0;            // the frame rate (and 24 fps display) this process started with
-std::string ini_path() { return bcr2_data_root() + "\\asura.ini"; }
-void load(Settings& s) {
-    if (FILE* f = fopen(ini_path().c_str(), "r")) {
-        char line[256];
-        while (fgets(line, sizeof line, f)) {
-            int v;
-            if (sscanf(line, " resscale = %d", &v) == 1) s.resscale = v < 0 ? 0 : v > 4 ? 4 : v;
-            else if (sscanf(line, " vsync = %d", &v) == 1) s.vsync = v < 0 ? 0 : v > 2 ? 2 : v;
-            else if (sscanf(line, " gamma = %d", &v) == 1) s.gamma = v < 50 ? 50 : v > 150 ? 150 : v;
-            else if (sscanf(line, " showfps = %d", &v) == 1) s.showfps = v ? 1 : 0;
-            else if (sscanf(line, " fps = %d", &v) == 1) s.fps = v >= 60 ? 60 : 30;   // 24 is no longer offered: an old ini's 24 runs at 30
-            else if (sscanf(line, " pulldown = %d", &v) == 1) s.pulldown = v ? 1 : 0;
-            else if (sscanf(line, " invincible = %d", &v) == 1) s.invincible = v ? 1 : 0;
-            else if (sscanf(line, " qteskip = %d", &v) == 1) s.qteskip = v ? 1 : 0;
-            else if (sscanf(line, " aa = %d", &v) == 1) s.aa = std::clamp(v, 0, 2);
-            else if (sscanf(line, " texfilter = %d", &v) == 1) s.texfilter = std::clamp(v, 0, 6);
-            else if (sscanf(line, " buttons = %d", &v) == 1) s.buttons = (v == 2 || v == 3) ? v : 0;
-            else if (sscanf(line, " skipintro = %d", &v) == 1) s.skipintro = v ? 1 : 0;
-            else if (sscanf(line, " outres = %d", &v) == 1) s.outres = (v == 720 || v == 1080 || v == 1440 || v == 2160) ? v : 0;
-        }
-        fclose(f);
-    }
-}
-void save(const Settings& s) {
-    if (FILE* f = fopen(ini_path().c_str(), "w")) {
-        fprintf(f, "; Asura's Wrath recomp settings (written by the Graphics Options menu)\n");
-        fprintf(f, "; resscale: 0 = auto, 1-4 = internal resolution as a multiple of 1280x720 (applies after a restart)\n");
-        fprintf(f, "resscale = %d\n", s.resscale);
-        fprintf(f, "; vsync: 0 = off, 1 = on, 2 = on for FreeSync / G-Sync displays (even frame pacing; applies after a restart)\n");
-        fprintf(f, "vsync = %d\n", s.vsync);
-        fprintf(f, "; gamma: 50-150 percent, 100 = unchanged, lower = darker\n");
-        fprintf(f, "gamma = %d\n", s.gamma);
-        fprintf(f, "; showfps: 1 = frames per second in the top-left corner\n");
-        fprintf(f, "showfps = %d\n", s.showfps);
-        fprintf(f, "; fps: 30 (as on the console) or 60 (applies after a restart)\n");
-        fprintf(f, "fps = %d\n", s.fps);
-        fprintf(f, "; pulldown (24 fps only): 0 = for G-Sync / FreeSync displays (tears without one), 1 = 2:3 pulldown on a 60 Hz display\n");
-        fprintf(f, "pulldown = %d\n", s.pulldown);
-        fprintf(f, "; Story Mode: invincible = 1, the player takes no damage; qteskip = 1, QTEs succeed by themselves (BURST stays with the player)\n");
-        fprintf(f, "invincible = %d\n", s.invincible);
-        fprintf(f, "qteskip = %d\n", s.qteskip);
-        fprintf(f, "; aa: anti-aliasing, 0 = off, 1 = FXAA, 2 = FXAA high\n");
-        fprintf(f, "aa = %d\n", s.aa);
-        fprintf(f, "; texfilter: 0 = as the game sets it, 1 = bilinear, 2 = trilinear, 3-6 = anisotropic 2x, 4x, 8x, 16x\n");
-        fprintf(f, "texfilter = %d\n", s.texfilter);
-        fprintf(f, "; buttons: button prompts, 0 = Xbox (as the game draws them), 2 = PlayStation, 3 = Switch\n");
-        fprintf(f, "buttons = %d\n", s.buttons);
-        fprintf(f, "; outres: output resolution in fullscreen, 0 = the display's own, or 720 / 1080 / 1440 / 2160 (the display scales it up)\n");
-        fprintf(f, "outres = %d\n", s.outres);
-        fprintf(f, "; skipintro: 1 = skip the splash screens (autosave notice and logos) when the game starts\n");
-        fprintf(f, "skipintro = %d\n", s.skipintro);
-        fclose(f);
-    }
-}
+void load(Settings& s) { asura_ini::load(bcr2_data_root(), s); }
+void save(const Settings& s) { asura_ini::save(bcr2_data_root(), s); }
 
 // ---- menu state ----
 std::atomic<bool> g_open{false}, g_capture{false};
@@ -252,6 +202,19 @@ void settings_apply_to_env() {
     else if (!g_envVsync && !g_runVrr) { const char* e = getenv("ASURA_VSYNC"); if (e) g_cur.vsync = g_saved.vsync = atoi(e) ? 1 : 0; }
     if (fps == 24) g_cur.pulldown = g_saved.pulldown = g_runPulldown;
     else g_lastRate = fps;
+}
+// The language reported to the game (XGetLanguage, ExGetXConfigSetting 3/9): ASURA_LANGUAGE=<name> by hand, else asura.ini, resolved against the
+// languages the player's copy holds (settings_ini.h). Read once, at the game's first ask; a change applies at the next start.
+int settings_xlanguage() {
+    static const int v = [] {
+        Settings s; load(s);
+        std::string key = s.language;
+        if (const char* e = getenv("ASURA_LANGUAGE")) { key = e; for (char& c : key) c = (char)tolower((unsigned char)c); }
+        const asura_ini::Language& l = asura_ini::resolve_language(bcr2_data_root(), key);
+        fprintf(stderr, "[options] language %s (asked for %s): %ls\n", l.key, key.c_str(), l.note);
+        return l.xlang;
+    }();
+    return v;
 }
 int settings_button_set() {                                                 // read by xenos.cpp at the first texture (ASURA_BUTTONS=0|2|3 by hand wins)
     if (const char* e = getenv("ASURA_BUTTONS")) { const int v = atoi(e); return (v == 2 || v == 3) ? v : 0; }
