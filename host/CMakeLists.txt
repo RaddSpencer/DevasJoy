@@ -16,7 +16,7 @@ target_include_directories(asura PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../ppc
     ${CMAKE_CURRENT_SOURCE_DIR}/generated
     C:/dev/XenonRecomp/thirdparty/simde)
-target_link_libraries(asura PRIVATE user32 gdi32 ole32 shell32 bcrypt xinput winmm d3d11 dxgi d3dcompiler windowscodecs comdlg32 ole32)
+target_link_libraries(asura PRIVATE user32 gdi32 ole32 shell32 bcrypt xinput winmm d3d11 dxgi windowscodecs comdlg32 ole32)
 target_link_options(asura PRIVATE /MAP:asura.map /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup)   # a windowed program: no console window (main.cpp)
 set(ASURA_GUEST_OPT "/O2" CACHE STRING "Optimisation flag for the recompiled game code")
 # guest memory is shared between threads and read through byte-swapping macros, so strict aliasing stays off (as in BCR2)
@@ -35,6 +35,16 @@ target_include_directories(asura PRIVATE ${FFMPEG_DIR}/include)
 target_link_directories(asura PRIVATE ${FFMPEG_DIR}/lib)
 file(GLOB FFMPEG_DLLS ${FFMPEG_DIR}/bin/avcodec-*.dll ${FFMPEG_DIR}/bin/avutil-*.dll ${FFMPEG_DIR}/bin/swresample-*.dll)
 add_custom_command(TARGET asura POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FFMPEG_DLLS} $<TARGET_FILE_DIR:asura>)
+
+# The HLSL compiler: the Windows SDK's redistributable d3dcompiler_47.dll, beside the exe as asura_d3dcompiler_47.dll. Wine/Proton has a built-in
+# d3dcompiler_47.dll that would be used instead of a file of that name; under its own name Microsoft's copy loads as is (load_compiler, xenos.cpp).
+find_file(ASURA_D3DCOMPILER_REDIST d3dcompiler_47.dll
+          PATHS "$ENV{WindowsSdkDir}Redist/D3D/x64" "C:/Program Files (x86)/Windows Kits/10/Redist/D3D/x64" NO_DEFAULT_PATH)
+if (ASURA_D3DCOMPILER_REDIST)
+    add_custom_command(TARGET asura POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different ${ASURA_D3DCOMPILER_REDIST} $<TARGET_FILE_DIR:asura>/asura_d3dcompiler_47.dll)
+else()
+    message(WARNING "Windows SDK Redist\\D3D\\x64\\d3dcompiler_47.dll not found: asura.exe will use the system's d3dcompiler_47.dll")
+endif()
 
 # Setup (setup.h): finds and verifies the player's game files. Its own small program, so it builds and runs without the recompiled code.
 # It applies the title update with XenonRecomp's XEX patcher (thirdparty/xexpatch, MIT) and libmspack's LZX decoder.

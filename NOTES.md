@@ -649,3 +649,29 @@ Every pixel shader had the render scale written into its source as a number, in 
 Path length: the longest file under the data folder is 114 characters (`game\dlc\981ED336...\DLCCOLLABO01\CookedXbox360\BC-S260_STE_A0030-0030_LOC_JPN.xxx`, 4 more while unpacking), and the host opens files with ANSI paths limited to 259. So the data folder's own path may be at most 140 characters (`ASURA_MAX_ROOT_LEN`, version.h). Setup says so and keeps OK greyed out, `--unpack` refuses, and asura.exe warns at start. Found when a test unpack in a deep scratch folder failed on one Lost Episode 2 file.
 
 Checked from the zip: the checksum matched; a 181-character folder was refused; a 139-character folder unpacked the game and five DLC in 22 s; asura.exe showed "Asura's Wrath (recomp) 0.1.0-beta.1" and logged the version, compiled shaders in 61 s and reached the title screen.
+
+### Shader screen stuck at 90% under Proton (beta report, 2026-11-28)
+Report: Ayn Odin 3 (Snapdragon 8 Elite, Turnip, GE-Proton 11-14 arm64). The first-start shader screen stopped at 90% on every attempt, also after clearing the cache, and the game would not start with `--log`.
+Likely cause, not yet confirmed from a log: the release ships no d3dcompiler_47.dll, so under Wine/Proton `D3DCompile` is Wine's built-in compiler (vkd3d-shader), not Microsoft's. The precompile screen waited for every queued compile with no time limit, so one compile that never returns held it forever.
+Changes:
+- The first `[shader]` line now names the HLSL compiler DLL, its version, the Wine version when running under Wine, and the core count.
+- While the screen waits, any compile running for 15 s or more is logged every 15 s, and its HLSL is written to `shadercache\stuck_<hash>.hlsl`.
+- After 45 s with no compile finishing (`ASURA_PRECOMPILESTALL=<s>`, 0 = wait forever), the screen closes and the game starts. The rest keep compiling in the background, and the precompile stamp is not written.
+- A compile that took more than 20 s is logged when it ends.
+- Test: `ASURA_TESTHANGCOMPILE=1` makes the first queued compile never return. Checked on a cold cache: the screen let go 45 s after the last compile finished, and the game rendered. The stuck shader was logged and its HLSL saved.
+A draw that must wait for a stuck shader (full-screen passes, large batches) could still stall in game.
+
+The fix under Proton: Microsoft's compiler ships with the game. The exe no longer links d3dcompiler.lib. `load_compiler` loads it at first use, in this order:
+1. `ASURA_D3DCOMPILER=<path>`
+2. `asura_d3dcompiler_47.dll` beside the exe
+3. the system's `d3dcompiler_47.dll`
+
+It then calls `D3DCompile` and `D3DCreateBlob` through pointers. If none of the three loads, a message box says so.
+The build copies the Windows SDK's redistributable `Redist\D3D\x64\d3dcompiler_47.dll` (10.0.26100.9457, Microsoft-signed; it imports only kernel32, advapi32 and rpcrt4) into `host\build` under that new name. make_release.ps1 ships it and refuses to package without it. The new name matters: under Wine a file named d3dcompiler_47.dll would load Wine's built-in compiler instead.
+Checked on Windows:
+- On a cold cache it loaded and compiled 2,508 shaders in 30 s.
+- With the warm cache it reached the game.
+- With the file removed it fell back to System32's copy and reached the game.
+
+The few `internal error: argument pulled into unrelated predicate` refusals were there with System32's compiler too (logs from 2026-11-16 and 11-22): an fxc bug on those shaders, not caused by this change.
+The README and BETA_TESTING texts now tell Proton/Wine players to log with `ASURA_LOG=1` (Steam launch options `ASURA_LOG=1 %command%`). Still unconfirmed on the tester's device.

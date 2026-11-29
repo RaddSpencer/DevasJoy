@@ -6,6 +6,8 @@
 #   asura.exe, asura_setup.exe       the recomp and its setup, stamped with the version and commit (host\version.h)
 #   avcodec/avutil/swresample DLLs   FFmpeg (LGPL), the XMA audio decoder
 #   msvcp140/vcruntime140 DLLs       the Visual C++ runtime, deployed beside the exes (allowed by Microsoft's redistribution terms)
+#   asura_d3dcompiler_47.dll         the Windows SDK's redistributable HLSL compiler (Redist\D3D\x64), renamed so Wine/Proton loads it
+#                                    instead of its own built-in d3dcompiler_47 (see load_compiler in host\xenos.cpp)
 #   shader_manifest.txt              the record of shaders the game uses (no game code: keys into the player's own files), compiled on first start
 #   README.txt, BETA_TESTING.txt, asura_debug.cmd (starts with a log), licenses\
 # No game files or anything made from them go in: the player's own copy is unpacked by asura_setup.exe into that folder (game\, private\).
@@ -55,6 +57,8 @@ if (Test-Path $Out) {
 
 Copy-Item "$build\asura.exe", "$build\asura_setup.exe" $Out
 Copy-Item "$build\avcodec-*.dll", "$build\avutil-*.dll", "$build\swresample-*.dll" $Out
+if (-not (Test-Path "$build\asura_d3dcompiler_47.dll")) { throw "host\build\asura_d3dcompiler_47.dll is missing (the build copies it from the Windows SDK's Redist\D3D\x64)" }
+Copy-Item "$build\asura_d3dcompiler_47.dll" $Out
 Copy-Item "$repo\shader_manifest.txt" $Out
 
 # Visual C++ runtime: the newest x64 CRT folder of the installed Visual Studio
@@ -113,6 +117,7 @@ Playing
 If something goes wrong
   - If the game crashes or stops with an error, it saves a report in the logs folder and says so.
   - To record a log, start asura_debug.cmd instead of asura.exe. The log is saved in the logs folder.
+    On Linux or a handheld with Proton/Wine, set ASURA_LOG=1 instead (Steam launch options: ASURA_LOG=1 %command%).
   - Please send the files from the logs folder with a short description of what happened.
 
 Updating to a new build: copy the new files over these. Your game data (game\, private\), saves and
@@ -145,7 +150,8 @@ What we'd like to hear about
   - Anything confusing in setup or this guide.
 
 How to report
-  Start asura_debug.cmd instead of asura.exe so a log is recorded, then send:
+  Start asura_debug.cmd instead of asura.exe so a log is recorded (with Proton/Wine: set ASURA_LOG=1, for example
+  Steam launch options ASURA_LOG=1 %command%), then send:
 
     Version:    $Version (commit $commit)   (also in the window title)
     PC:         Windows version, CPU, graphics card, RAM, display resolution and refresh rate

@@ -49,6 +49,7 @@ void report_problem(const char* kind, const std::string& title, const std::strin
 #include <wincodec.h>
 #include <dwmapi.h>
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "version.lib")                                    // GetFileVersionInfo: the HLSL compiler version in the log
 
 using Microsoft::WRL::ComPtr;
 
@@ -85,6 +86,7 @@ static double g_tDraw = 0, g_tResolve = 0, g_tTex = 0, g_tPresent = 0;
 static std::atomic<uint64_t> g_waitTicks[3];                                // ring empty, WAIT_REG_MEM, interrupt
 static std::atomic<uint64_t> g_nCompiles{0};
 static thread_local bool t_warmThread = false;                                // a pixel-shader warm-up thread (not counted as the game's compiles)
+static thread_local bool t_queueThread = false;                               // a compile-queue thread (background worker or precompile helper)
 static uint64_t g_nUploads = 0, g_upBytes = 0;
 void gpu_note_wait(int kind, uint64_t qpcTicks) { g_waitTicks[kind] += qpcTicks; }
 // Parts of the slowest draw and of the swap, for the [spike] line.
@@ -302,16 +304,88 @@ static const std::string& shader_cache_dir() {
     }();
     return dir;
 }
+// The HLSL compiler is loaded at run time, Microsoft's own copy first. Under Wine/Proton a DLL named d3dcompiler_47.dll resolves to Wine's
+// built-in compiler (vkd3d-shader), which stalled the first-start shader screen for good on a beta tester's Proton handheld. The release ships
+// the Windows SDK's redistributable compiler renamed to asura_d3dcompiler_47.dll, a name Wine has no built-in for, so it loads as is.
+// Order: ASURA_D3DCOMPILER=<path>, then asura_d3dcompiler_47.dll beside the exe, then the system's d3dcompiler_47.dll.
+static HMODULE g_compilerDll = nullptr;
+static pD3DCompile g_pD3DCompile = nullptr;
+static decltype(&D3DCreateBlob) g_pD3DCreateBlob = nullptr;
+static bool load_compiler() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        std::vector<std::wstring> tries;
+        if (const char* e = getenv("ASURA_D3DCOMPILER")) { wchar_t w[MAX_PATH]; MultiByteToWideChar(CP_ACP, 0, e, -1, w, MAX_PATH); tries.push_back(w); }
+        wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::wstring dir = exe; dir = dir.substr(0, dir.find_last_of(L'\\'));
+        tries.push_back(dir + L"\\asura_d3dcompiler_47.dll");
+        tries.push_back(L"d3dcompiler_47.dll");
+        for (const std::wstring& t : tries) {
+            HMODULE m = t.find(L'\\') != std::wstring::npos ? LoadLibraryExW(t.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH) : LoadLibraryW(t.c_str());
+            if (!m) continue;
+            auto c = (pD3DCompile)GetProcAddress(m, "D3DCompile");
+            auto b = (decltype(&D3DCreateBlob))GetProcAddress(m, "D3DCreateBlob");
+            if (c && b) { g_compilerDll = m; g_pD3DCompile = c; g_pD3DCreateBlob = b; return; }
+            FreeLibrary(m);
+        }
+        fprintf(stderr, "[shader] no HLSL compiler could be loaded (asura_d3dcompiler_47.dll beside the exe, or d3dcompiler_47.dll)\n");
+        MessageBoxA(nullptr, "The shader compiler could not be loaded.\n\nasura_d3dcompiler_47.dll should be next to asura.exe: unpack the whole release folder again.",
+                    "Asura's Wrath (recomp)", MB_OK | MB_ICONERROR);
+    });
+    return g_pD3DCompile != nullptr;
+}
+static HRESULT hlsl_compile(const void* src, SIZE_T n, const char* entry, const char* target, UINT flags, ID3DBlob** code, ID3DBlob** err) {
+    if (!load_compiler()) return E_FAIL;
+    return g_pD3DCompile(src, n, nullptr, nullptr, nullptr, entry, target, flags, 0, code, err);
+}
+static HRESULT hlsl_create_blob(SIZE_T n, ID3DBlob** blob) {
+    if (!load_compiler()) return E_FAIL;
+    return g_pD3DCreateBlob(n, blob);
+}
 static ComPtr<ID3DBlob> load_cached(const std::string& src, const char* target) {
     uint64_t h = fnv64(src.data(), src.size()); h = fnv64(target, strlen(target), h);
     std::string path = shader_cache_dir() + "\\" + S("%016llX.dxbc", (unsigned long long)h);
     ComPtr<ID3DBlob> blob;
     if (FILE* f = fopen(path.c_str(), "rb")) {
         fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-        if (n > 0 && SUCCEEDED(D3DCreateBlob(n, &blob))) { if (fread(blob->GetBufferPointer(), 1, n, f) != (size_t)n) blob.Reset(); }
+        if (n > 0 && SUCCEEDED(hlsl_create_blob(n, &blob))) { if (fread(blob->GetBufferPointer(), 1, n, f) != (size_t)n) blob.Reset(); }
         fclose(f);
     }
     return blob;
+}
+// Compiles in progress, so a compile that never returns can be named (Wine/Proton's built-in d3dcompiler has hung on the precompile screen).
+struct InFlightCompile { uint64_t hash; ULONGLONG start; const std::string* src; };
+static std::mutex g_inflightLock;
+static std::map<DWORD, InFlightCompile> g_inflight;
+// Logs every compile running for at least minSec, and writes its HLSL to the cache folder as stuck_<hash>.hlsl (once each). Returns how many.
+static int report_slow_compiles(double minSec) {
+    std::lock_guard<std::mutex> lk(g_inflightLock);
+    static std::set<uint64_t> written;
+    const ULONGLONG now = GetTickCount64();
+    int n = 0;
+    for (const auto& kv : g_inflight) {
+        const double sec = (now - kv.second.start) / 1000.0;
+        if (sec < minSec) continue;
+        n++;
+        fprintf(stderr, "[shader] compile %016llX has been running for %.0f s (thread %lu, %zu bytes of HLSL)\n", (unsigned long long)kv.second.hash, sec, kv.first, kv.second.src->size());
+        if (written.insert(kv.second.hash).second)
+            if (FILE* f = fopen((shader_cache_dir() + S("\\stuck_%016llX.hlsl", (unsigned long long)kv.second.hash)).c_str(), "wb")) { fwrite(kv.second.src->data(), 1, kv.second.src->size(), f); fclose(f); }
+    }
+    fflush(stderr);
+    return n;
+}
+// Which HLSL compiler this process uses, and whether it runs under Wine/Proton: needed to read any shader problem report.
+static void log_compiler_info() {
+    const char* wine = nullptr;
+    if (HMODULE nt = GetModuleHandleA("ntdll.dll")) if (auto f = (const char* (__cdecl*)())GetProcAddress(nt, "wine_get_version")) wine = f();
+    char path[MAX_PATH] = "none";
+    if (load_compiler()) GetModuleFileNameA(g_compilerDll, path, MAX_PATH);
+    std::string ver = "?";
+    DWORD dummy = 0, n = GetFileVersionInfoSizeA(path, &dummy);
+    if (n) { std::vector<char> b(n); VS_FIXEDFILEINFO* fi = nullptr; UINT len = 0;
+        if (GetFileVersionInfoA(path, 0, n, b.data()) && VerQueryValueA(b.data(), "\\", (void**)&fi, &len) && fi)
+            ver = S("%u.%u.%u.%u", HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS), HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS)); }
+    fprintf(stderr, "[shader] HLSL compiler %s (version %s)%s%s, %u logical cores\n", path, ver.c_str(), wine ? ", running under Wine " : "", wine ? wine : "", std::thread::hardware_concurrency());
 }
 static ComPtr<ID3DBlob> compile_cached(const std::string& src, const char* entry, const char* target) {
     const std::string& dir = shader_cache_dir();
@@ -321,8 +395,16 @@ static ComPtr<ID3DBlob> compile_cached(const std::string& src, const char* entry
     if (blob) return blob;
     ComPtr<ID3DBlob> err;
     if (!t_warmThread) g_nCompiles++;                                       // the [spike] count is the game's own compiles
-    HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry, target,
-                            D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_ENABLE_STRICTNESS * 0, 0, &blob, &err);
+    const ULONGLONG c0 = GetTickCount64();
+    { std::lock_guard<std::mutex> lk(g_inflightLock); g_inflight[GetCurrentThreadId()] = { h, c0, &src }; }
+    {   // ASURA_TESTHANGCOMPILE=1: the first compile never returns, to test the stuck-compile handling without Proton
+        static const bool kHang = getenv("ASURA_TESTHANGCOMPILE") != nullptr; static std::atomic<bool> hung{false};
+        if (kHang && t_queueThread && !hung.exchange(true)) for (;;) Sleep(1000);
+    }
+    HRESULT hr = hlsl_compile(src.data(), src.size(), entry, target, D3DCOMPILE_OPTIMIZATION_LEVEL1 | D3DCOMPILE_ENABLE_STRICTNESS * 0, &blob, &err);
+    { std::lock_guard<std::mutex> lk(g_inflightLock); g_inflight.erase(GetCurrentThreadId()); }
+    if (const ULONGLONG ms = GetTickCount64() - c0; ms > 20000)
+        fprintf(stderr, "[shader] compile %016llX took %.0f s (%s)\n", (unsigned long long)h, ms / 1000.0, SUCCEEDED(hr) ? "done" : "failed");
     if (FAILED(hr)) {
         fprintf(stderr, "[gfx] shader compile failed (%s): %s\n", target, err ? (const char*)err->GetBufferPointer() : "?");
         static int nd = 0;
@@ -659,6 +741,7 @@ static void finish_shader(XShader* sh, ID3DBlob* blob, bool isVs) {
     sh->ready.store(true, std::memory_order_release);
 }
 static void compile_worker() {
+    t_queueThread = true;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     for (;;) {
         CompileJob job;
@@ -1934,6 +2017,7 @@ static void start_ps_warmup() {
     }
 }
 static void shader_precompile() {
+    log_compiler_info();
     manifest_read();
     // The index of the player's own shaders (shaderindex.cpp): built once from the cooked packages (about 1.5 minutes), then
     // loaded on every start, since recording needs it too. Only when the game has no BCR2-style bundle.
@@ -2064,6 +2148,7 @@ static void shader_precompile() {
         const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
         const unsigned helpers = total > 64 && cores > 7 ? cores - 7 : 0;
         for (unsigned i = 0; i < helpers; i++) std::thread([] {
+            t_queueThread = true;
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             for (;;) {
                 CompileJob job;
@@ -2086,14 +2171,29 @@ static void shader_precompile() {
     int shown = -1;
     const bool showProgress = (total > 0 || g_progShown) && !getenv("ASURA_NOPROGRESS");
     if (showProgress) show_phase_progress(0);
+    // A compile that never returns (seen under Proton, whose built-in d3dcompiler is not Microsoft's) must not hold this screen forever:
+    // after kStallSec with nothing finishing, name the compiles still running and start the game; they go on in the background.
+    static const double kStallSec = getenv("ASURA_PRECOMPILESTALL") ? atof(getenv("ASURA_PRECOMPILESTALL")) : 45.0;
+    ULONGLONG lastChange = GetTickCount64(), lastReport = 0;
+    bool stalled = false;
     while (g_compilePending.load() > 0) {
         const int left = g_compilePending.load();
+        const ULONGLONG now = GetTickCount64();
         if (left != shown) {
-            shown = left; SetWindowTextA(g_hwnd, S("Asura's Wrath - preparing shaders (%d of %d)", total - left, total).c_str());
+            shown = left; lastChange = now;
+            SetWindowTextA(g_hwnd, S("Asura's Wrath - preparing shaders (%d of %d)", total - left, total).c_str());
             if (showProgress) show_phase_progress((total - left) * 100 / total);
+        }
+        if (now - lastReport >= 15000 && now - lastChange >= 15000) { lastReport = now; report_slow_compiles(15.0); }
+        if (kStallSec > 0 && now - lastChange >= (ULONGLONG)(kStallSec * 1000)) {
+            fprintf(stderr, "[shader] no shader finished compiling for %.0f s with %d of %d left: starting the game, the rest compile in the background\n", kStallSec, left, total);
+            report_slow_compiles(0.0);
+            stalled = true;
+            break;
         }
         Sleep(50);
     }
+    if (stalled) { if (showProgress) { show_phase_progress(100); end_progress(); } SetWindowTextA(g_hwnd, ASURA_TITLE); return; }   // no stamp: not finished
     if (showProgress) { show_phase_progress(100); end_progress(); }
     SetWindowTextA(g_hwnd, ASURA_TITLE);
     QueryPerformanceCounter(&t1);
