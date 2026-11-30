@@ -1,0 +1,2 @@
+// asura_launcher.exe resources: the Deva's Joy logo shown at the top of the window (launcher.cpp, draw_logo).
+1 RCDATA "../docs/devas-joy-logo.png"

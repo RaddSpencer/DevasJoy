@@ -7,6 +7,8 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <shellapi.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -15,8 +17,8 @@
 
 namespace {
 
-const std::wstring kTitleS = [] { const std::string t = ASURA_TITLE; return std::wstring(t.begin(), t.end()); }();
-const wchar_t* const kTitle = kTitleS.c_str();
+const wchar_t kTitle[] = L"Deva's Joy Launcher";
+const wchar_t kSubtitle[] = L"A native recompilation of Asura's Wrath for Xbox 360";
 
 // The folder holding game\disc: next to the exe, or up to three levels above it (host\build in development); else the exe's own folder.
 std::string g_root, g_exeDir;
@@ -47,7 +49,8 @@ struct Ui {
     HWND wnd = nullptr;
     HFONT font = nullptr, bold = nullptr, big = nullptr;
     int dpi = 96;
-    HWND title = nullptr, status = nullptr, langNote = nullptr, hint = nullptr;
+    HWND subtitle = nullptr, status = nullptr, langNote = nullptr, hint = nullptr;
+    HBITMAP logo = nullptr; int logoW = 0, logoH = 0;  // premultiplied BGRA, already at its size on screen
     HWND combo[16] = {};                         // by Id - idLanguage
     HWND check[16] = {};
     std::vector<HWND> labels, heads;
@@ -64,6 +67,34 @@ HWND child(const wchar_t* cls, const wchar_t* text, DWORD style, int id, DWORD e
     SendMessageW(h, WM_SETFONT, (WPARAM)g.font, TRUE);
     return h;
 }
+
+// The logo (resource 1, a PNG with alpha) decoded and scaled once to the given height, kept as a premultiplied DIB for AlphaBlend.
+void load_logo(int height) {
+    using Microsoft::WRL::ComPtr;
+    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(10));   // RT_RCDATA
+    HGLOBAL rg = r ? LoadResource(nullptr, r) : nullptr;
+    const BYTE* data = rg ? (const BYTE*)LockResource(rg) : nullptr;
+    if (!data) return;
+    ComPtr<IWICImagingFactory> f; ComPtr<IWICStream> st; ComPtr<IWICBitmapDecoder> dec; ComPtr<IWICBitmapFrameDecode> fr;
+    ComPtr<IWICBitmapScaler> sc; ComPtr<IWICFormatConverter> cv;
+    UINT w0 = 0, h0 = 0;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) ||
+        FAILED(f->CreateStream(&st)) || FAILED(st->InitializeFromMemory((BYTE*)data, SizeofResource(nullptr, r))) ||
+        FAILED(f->CreateDecoderFromStream(st.Get(), nullptr, WICDecodeMetadataCacheOnLoad, &dec)) || FAILED(dec->GetFrame(0, &fr)) ||
+        FAILED(fr->GetSize(&w0, &h0)) || !h0) return;
+    const int w = MulDiv(height, (int)w0, (int)h0);
+    if (FAILED(f->CreateBitmapScaler(&sc)) || FAILED(sc->Initialize(fr.Get(), w, height, WICBitmapInterpolationModeHighQualityCubic)) ||
+        FAILED(f->CreateFormatConverter(&cv)) ||
+        FAILED(cv->Initialize(sc.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))) return;
+    BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -height;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP b = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!b) return;
+    if (FAILED(cv->CopyPixels(nullptr, w * 4, w * 4 * height, (BYTE*)bits))) { DeleteObject(b); return; }
+    g.logo = b; g.logoW = w; g.logoH = height;
+}
+int logo_top() { return px(14); }
 
 int auto_scale() {                                    // as options.cpp: the smallest multiple of 1280x720 covering the output
     if (g.s.outres > 0) return std::clamp((g.s.outres + 719) / 720, 1, 4);
@@ -198,9 +229,10 @@ const Row kRight[] = {
 void layout() {
     RECT rc; GetClientRect(g.wnd, &rc);
     const int W = rc.right, m = px(18), gap = px(24), colW = (W - 2 * m - gap) / 2, rowH = px(30), ctlH = px(24);
-    MoveWindow(g.title, m, px(12), W - 2 * m, px(34), TRUE);
-    MoveWindow(g.status, m, px(48), W - 2 * m, px(36), TRUE);
-    const int top = px(94);
+    int y0 = logo_top() + (g.logo ? g.logoH : 0) + px(4);           // the logo is painted centered above (WM_PAINT)
+    MoveWindow(g.subtitle, m, y0, W - 2 * m, px(22), TRUE); y0 += px(32);
+    MoveWindow(g.status, m, y0, W - 2 * m, px(36), TRUE);
+    const int top = y0 + px(46);
     size_t li = 0, hi = 0;
     auto place = [&](const Row* rows, size_t n, int x, int labW) {
         int y = top;
@@ -233,7 +265,8 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         g.font = CreateFontIndirectW(&ncm.lfMessageFont);
         LOGFONTW lb = ncm.lfMessageFont; lb.lfWeight = FW_SEMIBOLD; g.bold = CreateFontIndirectW(&lb);
         LOGFONTW lg = lb; lg.lfHeight = lb.lfHeight * 8 / 5; g.big = CreateFontIndirectW(&lg);
-        g.title = child(L"STATIC", kTitle, SS_LEFT | SS_NOPREFIX, -1); SendMessageW(g.title, WM_SETFONT, (WPARAM)g.big, TRUE);
+        load_logo(px(104));
+        g.subtitle = child(L"STATIC", kSubtitle, SS_CENTER | SS_NOPREFIX, -1); SendMessageW(g.subtitle, WM_SETFONT, (WPARAM)g.bold, TRUE);
         g.status = child(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, -1);
         auto build = [&](const Row* rows, size_t n) {
             for (size_t i = 0; i < n; i++) {
@@ -257,6 +290,18 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_SIZE: layout(); return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        if (g.logo) {
+            RECT rc; GetClientRect(h, &rc);
+            HDC mem = CreateCompatibleDC(dc); HGDIOBJ old = SelectObject(mem, g.logo);
+            const BLENDFUNCTION bf{ AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+            AlphaBlend(dc, (rc.right - g.logoW) / 2, logo_top(), g.logoW, g.logoH, mem, 0, 0, g.logoW, g.logoH, bf);
+            SelectObject(mem, old); DeleteDC(mem);
+        }
+        EndPaint(h, &ps);
+        return 0;
+    }
     case WM_CTLCOLORSTATIC: {
         HDC dc = (HDC)wp;
         SetBkColor(dc, GetSysColor(COLOR_WINDOW));
@@ -294,13 +339,14 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES }; InitCommonControlsEx(&icc);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);   // WIC, for the logo
     find_root();
     g.dpi = (int)GetDpiForSystem();
     WNDCLASSW wc{}; wc.lpfnWndProc = wnd_proc; wc.hInstance = inst; wc.lpszClassName = L"AsuraLauncher";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW); wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
     RegisterClassW(&wc);
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT r{ 0, 0, px(860), px(470) }; AdjustWindowRectExForDpi(&r, style, FALSE, 0, g.dpi);
+    RECT r{ 0, 0, px(860), px(590) }; AdjustWindowRectExForDpi(&r, style, FALSE, 0, g.dpi);
     HWND h = CreateWindowExW(0, wc.lpszClassName, kTitle, style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     if (!h) return 1;
     ShowWindow(h, SW_SHOW);

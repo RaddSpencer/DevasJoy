@@ -47,9 +47,10 @@ else()
 endif()
 
 # Launcher (launcher.cpp): the Options overlay's settings and the language in a window before the game, then Play (asura.exe) or setup.
-add_executable(asura_launcher WIN32 launcher.cpp)
+add_executable(asura_launcher WIN32 launcher.cpp launcher.rc)   # launcher.rc: the Deva's Joy logo (docs/devas-joy-logo.png)
 set_source_files_properties(launcher.cpp PROPERTIES COMPILE_DEFINITIONS "NOMINMAX;_CRT_SECURE_NO_WARNINGS;UNICODE;_UNICODE" COMPILE_OPTIONS "/O2")
-target_link_libraries(asura_launcher PRIVATE user32 gdi32 shell32 comctl32)
+set_source_files_properties(launcher.rc PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/../docs/devas-joy-logo.png)
+target_link_libraries(asura_launcher PRIVATE user32 gdi32 shell32 comctl32 ole32 windowscodecs msimg32)
 
 # Setup (setup.h): finds and verifies the player's game files. Its own small program, so it builds and runs without the recompiled code.
 # It applies the title update with XenonRecomp's XEX patcher (thirdparty/xexpatch, MIT) and libmspack's LZX decoder.
