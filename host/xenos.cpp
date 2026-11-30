@@ -3363,6 +3363,80 @@ static ID3D11SamplerState* get_sampler(const uint32_t* tf, const TexUse& u) {
     return e.Get();
 }
 
+// ---- QUIT GAME on the main menu ----
+// The main menu (NEW GAME, EPISODE MENU, OPTIONS, EXTRAS) is a Scaleform movie (BCGFxUI_TitleMenu) whose cursor lives in its ActionScript. The
+// renderer reads it from the red highlight bar: two draws of vs 4213EBD9 with c9 = (-0.00086, row y, 0, 1), row y = -0.0949 - row * 0.0955
+// (NDC; the row's centre). A fifth row, QUIT GAME, is the host's: Down on EXTRAS selects it (xam.cpp quitmenu_input), the bar is then drawn
+// one row lower (c9.y patched for those two draws), the game's hint text (vs 156EA286, its box at c9 (-0.998, -0.657)) is left out, and the label
+// and the hint "Quit the game." are drawn over the picture (quitmenu_picture). A closes the game. ASURA_NOQUITMENU=1 turns it off.
+std::atomic<uint64_t> g_titleMenuTick{0};                                    // uescript.cpp: the frame the title menu last ticked
+static std::atomic<int> g_qmRow{-1};                                         // the row the game's bar is on (0-3), -1 none
+static std::atomic<uint64_t> g_qmRowFrame{0};
+static std::atomic<bool> g_qmActive{false};                                  // QUIT GAME selected
+static const float kQmRow0 = -0.09486f, kQmRowStep = -0.09555f;
+static bool quitmenu_enabled() { static const bool on = getenv("ASURA_NOQUITMENU") == nullptr; return on; }
+static bool quitmenu_menu_up() { return quitmenu_enabled() && g_titleMenuTick.load() + 3 >= g_frame && g_qmRowFrame.load() + 3 >= g_frame; }
+int quitmenu_row() { return quitmenu_menu_up() ? g_qmRow.load() : -1; }       // for xam.cpp
+bool quitmenu_active() { return g_qmActive.load(); }
+void quitmenu_set(bool on) {
+    if (g_qmActive.exchange(on) != on) fprintf(stderr, "[quitmenu] QUIT GAME %s at frame %llu\n", on ? "selected" : "left", (unsigned long long)g_frame);
+}
+void quitmenu_quit() {
+    fprintf(stderr, "[quitmenu] QUIT GAME chosen: closing the game\n"); fflush(stderr);
+    if (g_hwnd) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+}
+// In issue_draw, before the float constants are uploaded: 1 = the bar (row read; moved if QUIT GAME is selected), 2 = the hint line (skip it
+// while QUIT GAME is selected), 0 = anything else.
+static int quitmenu_draw_kind(uint32_t vsHash) {
+    if (!quitmenu_enabled() || (vsHash != 0x4213EBD9u && vsHash != 0x156EA286u) || g_titleMenuTick.load() + 3 < g_frame) return 0;
+    float x, y; memcpy(&x, &g_regs[R_CONST + 36], 4); memcpy(&y, &g_regs[R_CONST + 37], 4);
+    if (vsHash == 0x4213EBD9u && fabsf(x + 0.0008594f) < 0.0001f && y < -0.04f && y > -0.43f) {
+        const int row = (int)lroundf((y - kQmRow0) / kQmRowStep);
+        if (row >= 0 && row <= 3) { g_qmRow = row; g_qmRowFrame = g_frame; }
+        return 1;
+    }
+    if (vsHash == 0x156EA286u && fabsf(x + 0.99766f) < 0.003f && fabsf(y + 0.65694f) < 0.01f) return 2;   // the hint text (left-aligned box)
+    return 0;
+}
+// The overlay: the QUIT GAME label in its row, and while it is selected the hint. Premultiplied RGBA at the picture's size.
+bool quitmenu_picture(int w, int h, std::vector<uint8_t>& rgba, uint64_t& version) {
+    if (!quitmenu_menu_up() || w <= 0 || h <= 0) return false;
+    static int lastW = 0, lastH = 0; static bool lastActive = false; static uint64_t ver = 1;
+    const bool active = g_qmActive.load();
+    if (w == lastW && h == lastH && active == lastActive && version == ver) return true;
+    if (w != lastW || h != lastH || active != lastActive) ver++;
+    lastW = w; lastH = h; lastActive = active; version = ver;
+    BITMAPINFO bi{}; bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h; bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!bmp || !bits) { if (bmp) DeleteObject(bmp); DeleteDC(dc); return false; }
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
+    memset(bits, 0, (size_t)w * h * 4);
+    SetBkMode(dc, TRANSPARENT);
+    auto font = [&](float emOfHeight, int weight) { return CreateFontW(-(int)lroundf(h * emOfHeight), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, VARIABLE_PITCH | FF_ROMAN, L"Times New Roman"); };
+    HFONT fLabel = font(0.036f, FW_NORMAL), fHint = font(0.036f, FW_NORMAL);
+    auto text = [&](HFONT f, const wchar_t* s, float centreY) {             // centred on the screen, with a dark shadow as the game's labels have
+        SelectObject(dc, f);
+        const int cy = (int)lroundf(centreY * h), half = (int)lroundf(h * 0.03f);
+        RECT sh{ 1, cy - half + 1, w + 1, cy + half + 1 }; SetTextColor(dc, RGB(1, 1, 1)); DrawTextW(dc, s, -1, &sh, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        RECT r{ 0, cy - half, w, cy + half }; SetTextColor(dc, RGB(236, 232, 224)); DrawTextW(dc, s, -1, &r, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    };
+    text(fLabel, L"QUIT GAME", (1.0f - (kQmRow0 + 4 * kQmRowStep)) * 0.5f);
+    if (active) text(fHint, L"Quit the game.", (1.0f + 0.6986f) * 0.5f);
+    GdiFlush();
+    rgba.resize((size_t)w * h * 4);
+    const uint8_t* src = (const uint8_t*)bits;
+    for (size_t i = 0; i < (size_t)w * h; i++) {                            // text only: alpha from coverage (the shadow is near black, so its own alpha)
+        const uint8_t b = src[i * 4], g = src[i * 4 + 1], r = src[i * 4 + 2];
+        const uint8_t a = (uint8_t)std::max<int>(r, std::max(g, b));
+        const bool shadow = r == 1 && g == 1 && b == 1;
+        rgba[i * 4] = shadow ? 0 : r; rgba[i * 4 + 1] = shadow ? 0 : g; rgba[i * 4 + 2] = shadow ? 0 : b; rgba[i * 4 + 3] = shadow ? 160 : a;
+    }
+    SelectObject(dc, oldBmp); DeleteObject(fLabel); DeleteObject(fHint); DeleteObject(bmp); DeleteDC(dc);
+    return true;
+}
+
 // ---- draw ----
 static bool g_probeQLight = false;                                          // BCR2_PROBEQLIGHT: probe the BCR2_DUMPFRAME range without the draw trace, which changes timing
 struct ProbeQ { ComPtr<ID3D11Texture2D> st; ID3D11Resource* res = nullptr; std::string text; };
@@ -4255,6 +4329,13 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
     g_vsHash = (uint32_t)((unsigned long long)vs->hash >> 32);
     // A memexport draw: run its vertex shader once per vertex, writing guest memory, with no render target and no pixel shader.
     const bool mx = vs->memexport && mx_ready();
+    const int qmKind = quitmenu_draw_kind(g_vsHash);                              // QUIT GAME on the main menu: the bar and the hint line
+    if (qmKind == 2 && g_qmActive.load()) return;                           // the game's hint is replaced while QUIT GAME is selected
+    {   // ASURA_QMDEBUG: each vs 4213EBD9 draw while QUIT GAME is selected (finding the hint line)
+        static const bool kDbg = getenv("ASURA_QMDEBUG") != nullptr; static int nd = 0;
+        if (kDbg && g_qmActive.load() && nd < 200 && (g_vsHash == 0x4213EBD9u || g_vsHash == 0x156EA286u)) { nd++; float x, y; memcpy(&x, &g_regs[R_CONST + 36], 4); memcpy(&y, &g_regs[R_CONST + 37], 4);
+            fprintf(stderr, "[qmdebug] f=%llu vs=%08X num=%u c9=%.7g,%.7g kind=%d\n", (unsigned long long)g_frame, g_vsHash, num, x, y, qmKind); }
+    }
     // (a batched memexport is applied when this draw reads memory it may write: vertex streams, indices, textures; mx_flush_if_overlaps)
     if (vs->memexport && !mx) return;
     if (g_shotRingSize > 0) {   // the draw ring: what was drawn in each of the last frames, saved beside the F9 images
@@ -4830,7 +4911,15 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
             g_constDirty = true;                                            // the next draw gets the real value back
         }
     }
-    if (g_constDirty && !freezeThis) { upload_cb(g_cbFloat.Get(), &g_regs[R_CONST], 8192); g_constDirty = false; }
+    const bool qmMove = qmKind == 1 && g_qmActive.load();
+    if (qmMove) {                                                           // the game's highlight bar, one row below EXTRAS: on QUIT GAME
+        const uint32_t saved = g_regs[R_CONST + 37]; const float y = kQmRow0 + 4 * kQmRowStep;
+        memcpy(&g_regs[R_CONST + 37], &y, 4);
+        upload_cb(g_cbFloat.Get(), &g_regs[R_CONST], 8192);
+        g_regs[R_CONST + 37] = saved;
+        g_constDirty = true;
+    }
+    if (g_constDirty && !freezeThis && !qmMove) { upload_cb(g_cbFloat.Get(), &g_regs[R_CONST], 8192); g_constDirty = false; }
     ID3D11Buffer* cbs[2] = { g_cbFloat.Get(), g_cbState.Get() };
     g_ctx->VSSetConstantBuffers(0, 2, cbs);
     g_ctx->PSSetConstantBuffers(0, 2, cbs);
@@ -4964,11 +5053,12 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
         {   // ASURA_DRAWVERTS in a traced frame (ASURA_DUMPFRAME) on its own: that vertex shader's first stream (up to 64 words) as floats, and c0-c7
             static const char* kV = getenv("ASURA_DRAWVERTS");
             const uint32_t vf0 = g_regs[R_FETCH + 95 * 2] & ~3u, vfw = (g_regs[R_FETCH + 95 * 2 + 1] >> 2) & 0xFFFFFF;
-            if (kV && !kPrint && g_trace > 1000 && vf0 && S("%016llX", (unsigned long long)vs->hash) == kV) {
+            if (kV && !kPrint && g_trace > 1000 && vf0 && (S("%016llX", (unsigned long long)vs->hash) == kV || S("%016llX", (unsigned long long)g_vsHash) == kV)) {   // either hash: the trace prints g_vsHash
                 std::string v = S("[dpverts] f=%llu vf=%08X/%u:", (unsigned long long)g_frame, vf0, vfw);
                 for (uint32_t k = 0; k < vfw && k < 64; k++) { uint32_t w = _byteswap_ulong(*(const uint32_t*)phys(vf0 + k * 4)); float f; memcpy(&f, &w, 4); v += S(" %.6g", f); }
                 v += " C:";
-                for (int k = 0; k < 32; k++) v += S(" %.7g", reg_f(R_CONST + k));
+                static const int kN = getenv("ASURA_DRAWVERTSC") ? atoi(getenv("ASURA_DRAWVERTSC")) * 4 : 32;   // constants to print (vec4 count; default 8)
+                for (int k = 0; k < kN; k++) v += S(" %.7g", reg_f(R_CONST + k));
                 fprintf(stderr, "%s\n", v.c_str());
             }
         }
@@ -5139,7 +5229,8 @@ static void draw_overlay(OverlayPic& o, bool (*picture)(int, int, std::vector<ui
     g_ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
 }
 static void draw_options(int px, int py, int pw, int ph) {
-    static OverlayPic menu, fps;
+    static OverlayPic menu, fps, quit;
+    draw_overlay(quit, quitmenu_picture, px, py, pw, ph);                   // QUIT GAME on the main menu (under the Options overlay)
     const int mw = pw * 11 / 20, mh = ph * 11 / 20;
     draw_overlay(menu, options_picture, px + (pw - mw) / 2, py + (ph - mh) / 2, mw, mh);
     const int fh = std::max(ph / 24, 12), fw = fh * 6;                       // a small box in the top-left corner of the picture

@@ -890,7 +890,8 @@ PPC_FUNC(sub_82260F60) {
     static std::map<uint32_t, int> kinds;                                   // 2 BCGFxUI_Advertise, 0 anything else
     const uint32_t tCls = readable(tSelf, 0x40) ? rd32(tSelf + kClassOff) : 0;
     auto kit = kinds.find(tCls);
-    if (kit == kinds.end()) { const std::string n = ue_obj_name(tCls); kit = kinds.emplace(tCls, n == "BCGFxUI_Advertise" ? 2 : 0).first; }
+    if (kit == kinds.end()) { const std::string n = ue_obj_name(tCls); kit = kinds.emplace(tCls, n == "BCGFxUI_Advertise" ? 2 : n == "BCGFxUI_TitleMenu" ? 3 : 0).first; }
+    if (kit->second == 3) { extern std::atomic<uint64_t> g_titleMenuTick; g_titleMenuTick = gpu_frame_number(); }   // the main menu is up (QUIT GAME, xenos.cpp)
     // Story Mode: the help popups (BCGFxUI_Advertise with bUsePause: the game waits for A, such as episode 3's Synchronic tutorial)
     // are closed as soon as they take input: A is pressed once bInputNext is set (the "A Close" hint, about a second after opening;
     // an A before that is ignored, and setting bInputNext early didn't help: logs\endsync2).

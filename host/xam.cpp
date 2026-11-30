@@ -342,6 +342,36 @@ static void XamInputGetState_(PPCContext& ctx, uint8_t*) {
         const ULONGLONG now = GetTickCount64();
         if (now >= g_pressFrom.load() && now < g_pressUntil.load()) wr16(st + 4, rd16(st + 4) | g_pressButtons.load());
     }
+    {   // QUIT GAME, a fifth row on the main menu (xenos.cpp quitmenu_*): Down on EXTRAS selects it. While it is selected the game sees nothing;
+        // Up goes back to EXTRAS (the game's cursor never left it), Down hands over to the game (which wraps to NEW GAME), B goes to the game
+        // (back to the title), A closes the game. A Down or Up the host acted on is kept from the game until it is let go (no repeats).
+        int quitmenu_row(); bool quitmenu_active(); void quitmenu_set(bool); void quitmenu_quit();
+        static int prevDir = 0; static bool prevA = false, prevB = false, swallow = false;
+        const uint16_t btn = rd16(st + 4);
+        const int16_t lx = (int16_t)rd16(st + 8), ly = (int16_t)rd16(st + 10);
+        const int dir = ((btn & 0x0002) || ly < -16000) ? 1 : ((btn & 0x0001) || ly > 16000) ? -1 : 0;   // 1 down, -1 up
+        const bool a = (btn & 0x1000) != 0, bb = (btn & 0x2000) != 0;
+        const bool dirEdge = dir != 0 && dir != prevDir, aEdge = a && !prevA, bEdge = bb && !prevB;
+        prevDir = dir; prevA = a; prevB = bb;
+        const int row = quitmenu_row();
+        bool neutral = false;
+        if (row < 0) { if (quitmenu_active()) quitmenu_set(false); swallow = false; }
+        else if (!quitmenu_active()) {
+            if (row == 3 && dirEdge && dir == 1) { quitmenu_set(true); swallow = true; }
+        } else {
+            neutral = true;
+            if (dirEdge && dir == -1) { quitmenu_set(false); swallow = true; }
+            else if (dirEdge && dir == 1) { quitmenu_set(false); neutral = false; swallow = false; }   // the game moves on from EXTRAS
+            else if (bEdge) { quitmenu_set(false); neutral = false; }
+            else if (aEdge) quitmenu_quit();
+        }
+        if (swallow) {
+            if (dir == 0) swallow = false;
+            else { wr16(st + 4, rd16(st + 4) & ~0x000Fu); wr16(st + 8, 0); wr16(st + 10, 0); }   // d-pad and left stick held back
+        }
+        if (neutral) { wr16(st + 4, 0); g_base[st + 6] = 0; g_base[st + 7] = 0; for (int k = 8; k < 16; k += 2) wr16(st + k, 0); }
+        (void)lx;
+    }
     g_lastPad =(uint32_t)rd16(st + 4) | (uint32_t)g_base[st + 6] << 16 | (uint32_t)g_base[st + 7] << 24;
     ctx.r3.u64 = 0;
 }

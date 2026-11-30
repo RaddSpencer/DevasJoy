@@ -116,7 +116,7 @@ Playing
   - Language: chosen in asura_launcher.exe. English or Japanese with their own voices, or French, German,
     Italian or Spanish text and subtitles over the English voices, as far as your copy of the game has them.
   - Alt+Enter or F11 switches between a window and full screen.
-  - To quit, close the window (or Alt+F4); there is no Exit option in the game's menus.
+  - To quit, choose QUIT GAME on the main menu (below EXTRAS), or close the window (Alt+F4).
 
 If something goes wrong
   - If the game crashes or stops with an error, it saves a report in the logs folder and says so.
@@ -169,7 +169,6 @@ How to report
 Known issues in this build (no need to report these)
   - Keyboard and mouse are not supported; a controller is required.
   - PlayStation / Switch button prompts are not included; Xbox prompts are shown.
-  - No "Exit Game" option: close the window or press Alt+F4.
   - Story Mode (automatic QTEs and invincibility) is still being finished: a few QTEs may still show or
     not be answered, and some meters behave differently. You can switch it off in Options.
   - Now and then an object or its lighting appears a moment after a camera cut.

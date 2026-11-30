@@ -113,7 +113,7 @@ stops short.
 |---|---|
 | **Options** | Back / View on the controller, or F1, on the title screen |
 | **Full screen** | Alt+Enter or F11 |
-| **Quit** | Close the window or press Alt+F4 (there's no Exit option in the game's menus) |
+| **Quit** | QUIT GAME on the main menu (below EXTRAS), or close the window / Alt+F4 |
 
 **Options menu**
 

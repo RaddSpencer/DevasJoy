@@ -321,7 +321,7 @@ Options and UI:
 - [ ] Remove the 24 fps and 24 fps pulldown modes (no motion blur to make them worthwhile).
 - [ ] Dump textures and UI to a subfolder for HD replacements (partly there: `ASURA_MODDUMP`, `mods\textures`).
 - [x] Button labels: Xbox / PlayStation / Switch (2026-11-18). Options row "Button Labels" (ini `buttons` = 0 / 2 / 3, `ASURA_BUTTONS`); applies to textures loaded after the change. Replacements are built from the player's own textures by tools\make_prompts.ps1 from tools\prompts_map.txt (hashes as ASURA_MODDUMP names them) into assets\prompts\<set>\ (out of git: made from game art) and swapped by hash (xenos.cpp mods_texture). In-game prompts (QTEs, BURST): the game's icon is kept and only its label replaced (PlayStation shapes / L1 R1 L2 R2; Switch letters swapped by position, L R ZL ZR); 16 icons from episodes 1, 4 and 8 so far. Menus: one 256x128 glyph atlas (D6A5C18A385CCEE8) that already holds the game's own PlayStation glyphs (from the PS3 version) below the Xbox ones: the PlayStation set copies them up; the Switch set is drawn on those shapes. Checked: episode 1 LS prompt shows "L" (logsp1), Episode Menu legends in both sets (logs\mb2, mb3). Icons from episodes not yet dumped still show Xbox labels: dump them (ASURA_MODDUMP) and add a line to prompts_map.txt.
-- [ ] "Exit Game" option (in the game's menus, or in the host overlay).
+- [x] "Exit Game" option (2026-11-30): QUIT GAME, a fifth row on the main menu below EXTRAS (see "QUIT GAME on the main menu").
 
 Resolved: the planet noise (user, 2026-11-14).
 
@@ -819,3 +819,22 @@ Checked:
 What's left in the Mithra frame:
 - 186 ms in the draw calls. The frame draws about 10,000 newly streamed objects for the first time.
 - 54 ms converting its 52 MB of new textures.
+
+### QUIT GAME on the main menu (2026-11-30)
+The main menu (NEW GAME, EPISODE MENU, OPTIONS, EXTRAS) is a Scaleform movie (`BCGFxUI_TitleMenu`, movie "TitleMenu.TitleMenu"). Its items and cursor live in the movie's ActionScript:
+- No script property follows the selection.
+- Moving the cursor sends only `OnSoundSelect` and `FilterButtonInput`. Key `0A73` is Down; holding the button repeats about every 7 frames.
+- Down on EXTRAS wraps to NEW GAME.
+- EXTRAS is a separate movie (`BCGFxUI_Collection`) with six fixed widgets.
+
+A real fifth item would mean unpacking the compressed package that holds the movie, editing its ActionScript, and repacking. So the host adds the row (xenos.cpp `quitmenu_*`, xam.cpp, uescript.cpp):
+- **Where the cursor is:** from the red highlight bar. It is two draws of vs 4213EBD9 with c9 = (-0.00086, y, 0, 1); y is the row's centre in NDC, -0.0949 - row * 0.0955 (found with `ASURA_DRAWVERTS` / `ASURA_DRAWVERTSC` on a traced frame). The script hook notes when the title menu ticks (`g_titleMenuTick`), so this only applies on the main menu.
+- **Selecting it:** Down with the bar on EXTRAS (row 3) selects QUIT GAME. That Down is kept from the game until released, so the game's cursor stays on EXTRAS.
+- **While it is selected:**
+  - the bar's two draws get c9.y for row 4, so the game's own bar and glow show on QUIT GAME;
+  - the game's hint text (vs 156EA286, its box at c9 (-0.998, -0.657)) is left out;
+  - the game sees no input: Up goes back to EXTRAS, Down goes to the game (which wraps to NEW GAME), B goes to the game, and A closes the game (WM_CLOSE, as closing the window).
+- **The label and hint:** "QUIT GAME" in row 4 and "Quit the game." are drawn over the picture in Times New Roman with a dark shadow (`quitmenu_picture`, under the Options overlay). They are English only for now.
+- **Switches:** `ASURA_NOQUITMENU=1` turns it off. `ASURA_QMDEBUG=1` logs the menu's text and bar draws while QUIT GAME is selected.
+
+Checked with scripted input (`logs\quit3`): EXTRAS -> QUIT GAME -> Up to EXTRAS -> QUIT GAME -> Down wraps to NEW GAME -> Up wraps to EXTRAS -> QUIT GAME -> A, and the game closed.
