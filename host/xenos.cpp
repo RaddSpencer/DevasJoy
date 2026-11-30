@@ -145,6 +145,9 @@ static std::atomic<int> g_shotBurstLeft{0};
 static std::atomic<int> g_shotStep{1};
 static std::atomic<bool> g_ringDump{false};
 void capture_request() { g_ringDump = true; fprintf(stderr, "[capture] requested by the input replay\n"); }   // as if F9 were pressed (xam.cpp, ASURA_INPUTCAPTURE)
+int settings_target_fps();   // options.cpp: 30 or 60 (24)
+void io_frame_stats(uint64_t& reads, uint64_t& bytes, double& ms, std::string& level);   // kfile.cpp: the game's file reads since the last call
+void ue_event_stats(uint64_t& events, double& hostMs);   // uescript.cpp: script events and the hook's own host time since the last call
 bool bcr2_log_requested();   // main.cpp: true when --log was given, also before main() runs
 static const int g_shotRingSize = getenv("ASURA_SHOTRING") ? atoi(getenv("ASURA_SHOTRING")) : (bcr2_log_requested() ? 150 : 0);   // with --log, F9 saves 150 frames (every frame): 3.5 s before the press and 1.5 s after
 static uint64_t g_frame = 0;
@@ -155,6 +158,16 @@ static ComPtr<ID3D11DeviceContext> g_ctx;
 static ComPtr<ID3D11DeviceContext1> g_ctx1;
 static D3D_FEATURE_LEVEL g_featureLevel = D3D_FEATURE_LEVEL_11_0;           // 11_1 lets vertex shaders write UAVs (memexport)
 static uint64_t g_mxEpoch = 0;                                               // bumped when memexport writes guest memory: textures re-check their data
+// What memexport wrote this frame, as {epoch after the write, first, end}: a vertex stream copied earlier in the frame stays valid unless one
+// of these overlaps it (issue_draw). Invalidating every stream at every memexport draw copied a 20 MB frame's streams about 160 times
+// (3.35 GB at episode 1's start). More than kMxRangesMax in a frame: any write invalidates, as before.
+struct MxRange { uint64_t epoch; uint32_t lo, hi; };
+static std::vector<MxRange> g_mxRanges; static uint64_t g_mxRangesFrame = ~0ull; static bool g_mxRangesFull = false;
+static const size_t kMxRangesMax = 256;
+static uint32_t g_mxSrcLo = 0, g_mxSrcHi = 0;                               // the current memexport draw's vertex source range (issue_draw, for mx_finish)
+static int64_t g_mxVidLo = 0, g_mxVidHi = -1;                               // and its vertex indices plus the index offset (what the shader sees as r0.x)
+static bool mx_wrote_since(uint64_t epoch, uint32_t lo, uint32_t hi);
+static void mx_flush_if_overlaps(uint32_t lo, uint32_t hi, int tag);   // batched memexport (mx_finish): apply it before reading what it may write
 static ComPtr<IDXGISwapChain> g_swap;
 static ComPtr<ID3D11RenderTargetView> g_backRtv;
 static ComPtr<ID3D11Texture2D> g_backTex;
@@ -198,11 +211,21 @@ static ComPtr<ID3D11Texture2D> g_lutTex;
 static ComPtr<ID3D11ShaderResourceView> g_lutSrv;
 static ComPtr<ID3D11SamplerState> g_blitSampler;
 static const uint32_t kVbRingSize = 64u << 20, kIbRingSize = 16u << 20;
-static const int kVbRings = 3;
+// Three rings to start with; up to kVbRings when a frame comes back round to a ring the GPU is still reading (vb_alloc): a scene's first frame
+// once drew 13,253 times (every newly streamed object, once) and held for 745 ms at episode 1's cut to Mithra.
+static const int kVbRings = 8;
+static int g_vbRingCount = 3;
 static ComPtr<ID3D11Buffer> g_vbRings[kVbRings];
 static ComPtr<ID3D11ShaderResourceView> g_vbSrvs[kVbRings];
 static ComPtr<ID3D11Query> g_vbDone[kVbRings];                               // signalled when the GPU has finished with that ring's last contents
 static bool g_vbUsed[kVbRings] = {};
+// Each ring's contents since it was last started over: a stream copied into a ring stays usable, by any later draw this frame, until that ring is
+// started over (issue_draw binds the ring holding all of a draw's streams). Huge shared vertex buffers used to be copied again after every
+// ring switch: a scene's first frame copied 9.3 GB of vertex data in 146 switches (683 ms) at episode 1's cut to Mithra.
+static uint64_t g_vbRingSerial[kVbRings] = {}, g_vbSerialNext = 0;
+static ID3D11ShaderResourceView* vb_ring_srv(uint64_t serial) { for (int i = 0; i < kVbRings; i++) if (g_vbRingSerial[i] == serial && g_vbSrvs[i]) return g_vbSrvs[i].Get(); return nullptr; }
+static uint64_t g_vbFrameBytes = 0, g_vbFrameSwitches = 0, g_vbFrameDiscards = 0, g_vbFrameDistinct = 0, g_vbFrameBiggest = 0;
+static uint64_t g_vbMissChanged = 0, g_vbMissMoved = 0, g_vbMissRing = 0;   // misses of a stream cached this frame: its data changed / memexport wrote it / its ring was started over   // this frame: vertex bytes copied, ring switches, switches that had to discard ([hitch])
 static int g_vbIndex = 0;
 static uint32_t g_vbPos = 0, g_ibPos = 0;
 static uint64_t g_vbGen = 0;                                                // bumped whenever vertex ring data can be overwritten or the buffer changes (vertex cache in issue_draw)
@@ -614,10 +637,12 @@ static bool device_init() {
     sv.BufferEx.NumElements = kVbRingSize / 4; sv.BufferEx.Flags = D3D11_BUFFEREX_SRV_FLAG_RAW;
     {   // Several rings, so a wrap can move to one the GPU has finished with. Discarding a ring this large stalled the render thread for 3 to 15 ms.
         D3D11_QUERY_DESC qd{}; qd.Query = D3D11_QUERY_EVENT;
-        for (int i = 0; i < kVbRings; i++) {
+        if (const char* e = getenv("ASURA_VBRINGS")) g_vbRingCount = std::clamp(atoi(e), 1, kVbRings);   // rings to start with (testing the growth)
+        for (int i = 0; i < g_vbRingCount; i++) {
             g_dev->CreateBuffer(&vb, nullptr, &g_vbRings[i]);
             g_dev->CreateShaderResourceView(g_vbRings[i].Get(), &sv, &g_vbSrvs[i]);
             g_dev->CreateQuery(&qd, &g_vbDone[i]);
+            g_vbRingSerial[i] = ++g_vbSerialNext;
         }
         g_vbRing = g_vbRings[0]; g_vbSrv = g_vbSrvs[0];
     }
@@ -798,6 +823,7 @@ static void queue_compile(XShader* sh, std::string src, bool isVs, std::string f
 // when a level first appears: half a scene missing for most of a second looks worse than a short wait. Otherwise a draw waits only for what is left of a
 // small per-frame budget and is then left out for this frame.
 static double g_compileWaitMs = 0;                                           // used this frame
+static uint64_t g_lastLeftOut = 0;                                          // the previous frame's g_drawsLeftOut, for [hitch]
 static uint64_t g_drawsLeftOut = 0, g_leftOutVs = 0, g_leftOutPs = 0;   // draws left out, and how many waited on their vertex / pixel shader
 static bool shaders_ready(XShader* a, XShader* b, bool mustWait) {
     a = run_sh(a); b = run_sh(b);
@@ -902,7 +928,7 @@ static const char* kMemExport = R"(
 RWByteAddressBuffer MX : register(u1);
 void mx_put(uint addr, uint val, uint mask) {
   uint slot; MX.InterlockedAdd(0, 1u, slot);
-  if (slot < 2097152u) MX.Store3(16u + slot * 16u, uint3(addr, val, mask));
+  if (slot < 2097152u) MX.Store4(16u + slot * 16u, uint4(addr, val, mask, MX.Load(4u)));   // dword 1 of the header: the draw's number in its batch
 }
 uint mx_sw(uint v, uint e) {
   if (e == 1u) return ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
@@ -2388,6 +2414,42 @@ static bool tex_fmt(uint32_t f, TexFmt& o) {
     }
     return false;
 }
+// Rows [0, n) split across a small pool of worker threads plus the caller, for converting large textures: a cut that streams in 10-40 MB of
+// new textures spent 30-70 ms of one frame doing it on the render thread (beta 2 test, NOTES.md). fn(first, last) must touch only its own rows.
+// Small jobs run inline. ASURA_TEXTHREADS=<n> sets the pool size (0: always inline).
+static void par_rows(uint32_t n, size_t bytes, const std::function<void(uint32_t, uint32_t)>& fn) {
+    static const unsigned kThreads = getenv("ASURA_TEXTHREADS") ? (unsigned)std::max(0, atoi(getenv("ASURA_TEXTHREADS")))
+                                                                 : std::min(8u, std::max(1u, std::thread::hardware_concurrency() / 3));
+    if (kThreads == 0 || bytes < 256 * 1024 || n < 16) { fn(0, n); return; }
+    struct Pool {
+        std::mutex m; std::condition_variable wake, done;
+        const std::function<void(uint32_t, uint32_t)>* job = nullptr;
+        uint32_t n = 0, chunk = 0; std::atomic<uint32_t> next{0}; int busy = 0; uint64_t gen = 0;
+        void work() { for (;;) { const uint32_t a = next.fetch_add(chunk); if (a >= n) break; (*job)(a, std::min(n, a + chunk)); } }
+    };
+    static Pool* p = [] {
+        Pool* q = new Pool();
+        for (unsigned i = 0; i < kThreads; i++) std::thread([q] {
+            uint64_t seen = 0;
+            for (;;) {
+                { std::unique_lock<std::mutex> lk(q->m); q->wake.wait(lk, [&] { return q->gen != seen; }); seen = q->gen; q->busy++; }
+                q->work();
+                { std::lock_guard<std::mutex> lk(q->m); if (--q->busy == 0) q->done.notify_all(); }
+            }
+        }).detach();
+        return q;
+    }();
+    {
+        std::unique_lock<std::mutex> lk(p->m);
+        p->done.wait(lk, [&] { return p->busy == 0; });                     // a worker that woke late for the last job is done with it
+        p->job = &fn; p->n = n; p->chunk = std::max(4u, n / (kThreads * 4 + 4)); p->next = 0; p->gen++;
+    }
+    p->wake.notify_all();
+    p->work();                                                              // the caller takes rows too
+    std::unique_lock<std::mutex> lk(p->m);
+    p->done.wait(lk, [&] { return p->busy == 0 && p->next.load() >= p->n; });
+    p->job = nullptr;
+}
 static inline void swap_block(uint8_t* p, uint32_t n, uint32_t endian) {
     switch (endian) {
       case 1: for (uint32_t i = 0; i + 2 <= n; i += 2) std::swap(p[i], p[i + 1]); break;
@@ -3020,6 +3082,8 @@ static HostTex* get_texture(const FetchInfo& fi) {
             fputc('\n', stderr);
         }
     }
+    mx_flush_if_overlaps(fi.base, fi.base + total, 0xF4);                    // a pending memexport may write this texture (mips: bounded by the base size)
+    if (fi.mipBase) mx_flush_if_overlaps(fi.mipBase, fi.mipBase + total, 0xF4);
     if (ht->lastFrame == g_frame && ht->mxEpoch == g_mxEpoch && (ht->srv || ht->mod)) return ht->mod ? ht->mod : ht;
     ht->lastFrame = g_frame; ht->mxEpoch = g_mxEpoch;
     PerfScope perfTex(g_tTex);
@@ -3053,15 +3117,18 @@ static HostTex* get_texture(const FetchInfo& fi) {
     for (uint32_t f = 0; f < fi.faces; f++) {
         uint32_t faceBase = fi.base + sliceBytes * f;
         uint8_t* dstFace = out.data() + (size_t)f * blocksW * blocksH * outBpb;
-        for (uint32_t y = 0; y < blocksH; y++) {
-            uint8_t* dst = dstFace + (size_t)y * blocksW * outBpb;
-            for (uint32_t x = 0; x < blocksW; x++, dst += outBpb) {
-                uint32_t a = fi.tiled ? tiled2d(x + offX, y + offY, pitchAligned, bl2) : (y + offY) * rowBytes + (x + offX) * tf.bpb;
-                memcpy(tmp, phys(faceBase + a), tf.bpb);
-                swap_block(tmp, tf.bpb, fi.endian);
-                if (tf.conv) unpack_rgba8(tf.conv, tmp, dst); else memcpy(dst, tmp, tf.bpb);
+        par_rows(blocksH, (size_t)blocksW * blocksH * outBpb, [&](uint32_t y0, uint32_t y1) {
+            uint8_t t[16];
+            for (uint32_t y = y0; y < y1; y++) {
+                uint8_t* dst = dstFace + (size_t)y * blocksW * outBpb;
+                for (uint32_t x = 0; x < blocksW; x++, dst += outBpb) {
+                    uint32_t a = fi.tiled ? tiled2d(x + offX, y + offY, pitchAligned, bl2) : (y + offY) * rowBytes + (x + offX) * tf.bpb;
+                    memcpy(t, phys(faceBase + a), tf.bpb);
+                    swap_block(t, tf.bpb, fi.endian);
+                    if (tf.conv) unpack_rgba8(tf.conv, t, dst); else memcpy(dst, t, tf.bpb);
+                }
             }
-        }
+        });
     }
     if (fi.fmt == 20 && fi.faces == 1) {                                    // DXT5: white wherever it is not transparent (a font page; Story Mode's tug of war keeps these)
         bool white = true;
@@ -3123,15 +3190,18 @@ static HostTex* get_texture(const FetchInfo& fi) {
         std::vector<uint8_t> lvl((size_t)hbw * hbh * outBpb);
         for (uint32_t f = 0; f < fi.faces; f++) {
             uint32_t faceBase = fi.mipBase + ms.offset + ms.stride * f;
-            for (uint32_t y = 0; y < gbh; y++) {
-                uint8_t* dst = lvl.data() + (size_t)y * hbw * outBpb;
-                for (uint32_t x = 0; x < gbw; x++, dst += outBpb) {
-                    uint32_t a = fi.tiled ? tiled2d(x + ox, y + oy, ms.pitchBlocks, bl2) : (y + oy) * ms.rowBytes + (x + ox) * tf.bpb;
-                    memcpy(tmp, phys(faceBase + a), tf.bpb);
-                    swap_block(tmp, tf.bpb, fi.endian);
-                    if (tf.conv) unpack_rgba8(tf.conv, tmp, dst); else memcpy(dst, tmp, tf.bpb);
+            par_rows(gbh, (size_t)gbw * gbh * outBpb, [&](uint32_t y0, uint32_t y1) {
+                uint8_t t[16];
+                for (uint32_t y = y0; y < y1; y++) {
+                    uint8_t* dst = lvl.data() + (size_t)y * hbw * outBpb;
+                    for (uint32_t x = 0; x < gbw; x++, dst += outBpb) {
+                        uint32_t a = fi.tiled ? tiled2d(x + ox, y + oy, ms.pitchBlocks, bl2) : (y + oy) * ms.rowBytes + (x + ox) * tf.bpb;
+                        memcpy(t, phys(faceBase + a), tf.bpb);
+                        swap_block(t, tf.bpb, fi.endian);
+                        if (tf.conv) unpack_rgba8(tf.conv, t, dst); else memcpy(dst, t, tf.bpb);
+                    }
                 }
-            }
+            });
             g_ctx->UpdateSubresource(ht->tex.Get(), D3D11CalcSubresource(l, f, levels), nullptr, lvl.data(), hbw * outBpb, hbw * hbh * outBpb);
             static const char* kDumpMips = getenv("ASURA_TEXDUMPMIPS");      // dir: every mip level too (files <base + level>_f<fmt>_<w>x<h>)
             if (kDumpMips && f == 0 && hbw * tf.block >= 8 && texdump_wanted(fi.base)) {
@@ -3339,20 +3409,38 @@ static uint32_t vb_alloc(uint32_t size, uint8_t*& ptr) {
         if (g_vbPos + size > kVbRingSize) {
             g_ctx->End(g_vbDone[g_vbIndex].Get());
             g_vbUsed[g_vbIndex] = true;
-            g_vbIndex = (g_vbIndex + 1) % kVbRings; g_vbGen++;
-            g_vbRing = g_vbRings[g_vbIndex]; g_vbSrv = g_vbSrvs[g_vbIndex];
+            g_vbIndex = (g_vbIndex + 1) % g_vbRingCount; g_vbGen++; g_vbFrameSwitches++;
             g_vbPos = 0;
-            // Normally that ring is long finished. If not, as in a burst of huge frames, a discard is the safe way to get memory.
+            // Normally that ring is long finished. If the GPU still reads it (a burst of huge frames), another ring is made, up to kVbRings,
+            // rather than discarding one (a 64 MB discard held the render thread 3 to 15 ms, and a wrap invalidates the streams reused this frame).
             BOOL done = FALSE;
-            if (!g_vbUsed[g_vbIndex] || g_ctx->GetData(g_vbDone[g_vbIndex].Get(), &done, sizeof done, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || !done) mode = D3D11_MAP_WRITE_DISCARD;
+            const bool busy = g_vbUsed[g_vbIndex] && (g_ctx->GetData(g_vbDone[g_vbIndex].Get(), &done, sizeof done, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || !done);
+            if (busy && g_vbRingCount < kVbRings) {
+                const int k = g_vbRingCount;
+                D3D11_BUFFER_DESC vd{}; g_vbRings[0]->GetDesc(&vd);
+                D3D11_SHADER_RESOURCE_VIEW_DESC sd{}; g_vbSrvs[0]->GetDesc(&sd);
+                D3D11_QUERY_DESC qd{}; qd.Query = D3D11_QUERY_EVENT;
+                if (SUCCEEDED(g_dev->CreateBuffer(&vd, nullptr, &g_vbRings[k])) && SUCCEEDED(g_dev->CreateShaderResourceView(g_vbRings[k].Get(), &sd, &g_vbSrvs[k])) &&
+                    SUCCEEDED(g_dev->CreateQuery(&qd, &g_vbDone[k]))) {
+                    // the new ring goes in after the current one, so the round continues through it and on to the busy one later
+                    for (int j = k; j > g_vbIndex; j--) { std::swap(g_vbRings[j], g_vbRings[j - 1]); std::swap(g_vbSrvs[j], g_vbSrvs[j - 1]); std::swap(g_vbDone[j], g_vbDone[j - 1]); std::swap(g_vbUsed[j], g_vbUsed[j - 1]); std::swap(g_vbRingSerial[j], g_vbRingSerial[j - 1]); }
+                    g_vbUsed[g_vbIndex] = false;
+                    g_vbRingCount++;
+                    fprintf(stderr, "[gfx] vertex ring %d added at frame %llu (the next one was still in use)\n", g_vbRingCount, (unsigned long long)g_frame);
+                }
+            }
+            g_vbRing = g_vbRings[g_vbIndex]; g_vbSrv = g_vbSrvs[g_vbIndex];
+            g_vbRingSerial[g_vbIndex] = ++g_vbSerialNext;                  // started over: what it held is gone
+            done = FALSE;
+            if (!g_vbUsed[g_vbIndex] || g_ctx->GetData(g_vbDone[g_vbIndex].Get(), &done, sizeof done, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK || !done) { mode = D3D11_MAP_WRITE_DISCARD; if (g_vbUsed[g_vbIndex]) g_vbFrameDiscards++; }
         } else if (!g_vbUsed[g_vbIndex] && g_vbPos == 0) mode = D3D11_MAP_WRITE_DISCARD;   // the first map of a new buffer
         { PerfScope t(g_sVb); g_ctx->Map(g_vbRing.Get(), 0, mode, 0, &ms); }
         ptr = (uint8_t*)ms.pData + g_vbPos;
     } else {
         static std::vector<uint8_t> scratch; scratch.resize(size); ptr = scratch.data();
-        if (g_vbPos + size > kVbRingSize) { g_vbPos = 0; g_vbGen++; }
+        if (g_vbPos + size > kVbRingSize) { g_vbPos = 0; g_vbGen++; g_vbRingSerial[0] = ++g_vbSerialNext; }
     }
-    uint32_t r = g_vbPos; g_vbPos += size;
+    uint32_t r = g_vbPos; g_vbPos += size; g_vbFrameBytes += size;
     return r;
 }
 // Makes the next vb_alloc start a fresh ring buffer if this many bytes would not fit in the current one (see issue_draw).
@@ -3498,46 +3586,318 @@ static bool mx_ready() {
     ok = 1;
     return true;
 }
+// Memexport draws are batched. The texture pool's copies come in runs of up to 1,132 draws a frame (episode 1's start), and reading each one's
+// records back on its own waited for the GPU twice a draw: about 100 ms of the startup frame, and part of the hold at the cut to Mithra.
+// Now a run of memexport draws appends to the record buffer, each record tagged with its draw's number in the batch (header dword 1), and
+// mx_flush_pending reads them back once and applies them in order: before any other draw or resolve, before any packet that isn't state,
+// constants or a shader load (fences, memory writes, interrupts and swaps reach the CPU: gpu_packet), and when the batch gets large.
+// That is only right if no draw of a batch reads (as its vertex source) memory an earlier draw of the batch wrote: none did in a whole
+// episode 1 replay (5,000 draws), and every flush checks it again ([mx] hazard line). ASURA_MXSYNC=1: read back after every draw, as before.
+struct MxWrite { uint32_t addr, val, mask; };
+struct MxPending { uint32_t srcLo, srcHi, prim, num; uint64_t vsHash; uint32_t dstLo, dstHi; std::vector<MxWrite> expect; bool checked = false; };   // dst: the most the draw can write (mx_dst_bound)
+static std::vector<MxPending> g_mxPending;
+static uint64_t g_mxPendingEst = 0;                                         // records the batch may hold (a bound, to flush before kMxCap)
+static uint64_t g_mxHazards = 0, g_mxBatches = 0, g_mxBatchDraws = 0, g_mxLongestBatch = 0;
+// Whether a pending (batched, not yet applied) memexport draw may write any of [lo, hi): what reads guest memory checks this first and
+// flushes the batch if so (vertex streams, index buffers, textures; mx_flush_pending).
+static bool mx_pending_overlaps(uint32_t lo, uint32_t hi) {
+    for (const MxPending& m : g_mxPending) if (lo < m.dstHi && m.dstLo < hi) return true;
+    return false;
+}
+static void mx_flush_if_overlaps(uint32_t lo, uint32_t hi, int tag) {
+    extern uint64_t g_mxFlushOp[256];
+    if (!g_mxPending.empty() && mx_pending_overlaps(lo, hi)) { g_mxFlushOp[tag & 255]++; void mx_flush_pending_fwd(); mx_flush_pending_fwd(); }
+}
+uint64_t g_mxFlushOp[256] = {};                                              // which packets flushed a memexport batch (the [mxrun] line)
+// ---- the texture pool's copier on the CPU ----
+// vs 32F7068C769B5B04 (its translated HLSL, ASURA_SHADERDUMP): each point v reads 8 x 8 bytes at stream + (v + index offset) * 64 from vertex
+// fetch slot 95 as four 16-bit values each (reordered y, x, w, z), then r = m0(c255.w, v + offset - c7.x) and exports the first four at
+// eA = m0(r, c255.xyxx) + c6 and the last four at r + c255.z. mx_cpu_put below is mx_flush (kMemExport) in C++, in the same float steps.
+// ASURA_MXCPU=check: the GPU still copies and every flush compares its records with these ([mx] cpu check); =on: the copy happens here, with no
+// draw, upload or readback; =off: neither.
+static int mx_cpu_mode() {
+    static const int m = [] { const char* e = getenv("ASURA_MXCPU"); if (!e) return 2; if (!strcmp(e, "check")) return 1; if (!strcmp(e, "off") || !strcmp(e, "0")) return 0; return 2; }();
+    return m;   // 0 off, 1 check, 2 on
+}
+static inline float mx_m0(float a, float b) { return (a == 0.0f || b == 0.0f) ? 0.0f : a * b; }
+static inline uint32_t mx_sw_c(uint32_t v, uint32_t e) {
+    if (e == 1u) return ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
+    if (e == 2u || e == 4u || e == 5u) return _byteswap_ulong(v);
+    if (e == 3u) return (v << 16) | (v >> 16);
+    return v;
+}
+static inline uint32_t mx_n_c(float f, uint32_t w, uint32_t sgn, uint32_t integ) {
+    if (std::isnan(f)) f = 0.0f;
+    const uint32_t m = (1u << w) - 1u;
+    if (integ) {
+        if (sgn) { const float h = (float)(1u << (w - 1u)); const float g = std::min(std::max(f, -h), h - 1.0f); return (uint32_t)(int32_t)(g + (g < 0.0f ? -0.5f : 0.5f)) & m; }
+        return (uint32_t)(std::min(std::max(f, 0.0f), (float)m) + 0.5f) & m;
+    }
+    if (sgn) { const float g = std::min(std::max(f, -1.0f), 1.0f) * (float)((1u << (w - 1u)) - 1u); return (uint32_t)(int32_t)(g + (g < 0.0f ? -0.5f : 0.5f)) & m; }
+    return (uint32_t)(std::min(std::max(f, 0.0f), 1.0f) * (float)m + 0.5f) & m;
+}
+static inline uint32_t mx_f16(float f) {                                    // f32tof16: round to nearest even
+    uint32_t x; memcpy(&x, &f, 4);
+    const uint32_t sgn = (x >> 16) & 0x8000u; int32_t e = (int32_t)((x >> 23) & 0xFF) - 127 + 15; uint32_t m = x & 0x7FFFFFu;
+    if (((x >> 23) & 0xFF) == 0xFF) return sgn | 0x7C00u | (m ? 0x200u : 0u);
+    if (e >= 31) return sgn | 0x7C00u;
+    if (e <= 0) {
+        if (e < -10) return sgn;
+        m |= 0x800000u; const uint32_t sh = (uint32_t)(14 - e); uint32_t r = m >> sh; const uint32_t rem = m & ((1u << sh) - 1u), half = 1u << (sh - 1u);
+        if (rem > half || (rem == half && (r & 1u))) r++;
+        return sgn | r;
+    }
+    uint32_t r = ((uint32_t)e << 10) | (m >> 13); const uint32_t rem = m & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) r++;
+    return sgn | r;
+}
+static void mx_cpu_put(const float eA[4], const float eM[][4], uint32_t emw, std::vector<MxWrite>& out) {
+    uint32_t a[4]; memcpy(a, eA, 16);
+    if ((a[0] >> 30) != 1u || (a[1] >> 23) != 0x96u || (a[2] >> 23) != 0x96u || (a[3] >> 23) != 0x96u) return;
+    const uint32_t idx = a[1] & 0x7FFFFFu, cnt = a[3] & 0x7FFFFFu, base = (a[0] & 0x3FFFFFFFu) << 2;
+    const uint32_t e = a[2] & 7u, fmt = (a[2] >> 8) & 63u, sg = (a[2] >> 16) & 1u, it = (a[2] >> 17) & 1u, rbs = (a[2] >> 19) & 1u;
+    uint32_t lb = 9u;
+    if (fmt == 2u || fmt == 8u || fmt == 9u) lb = 0u;
+    else if (fmt == 4u || fmt == 10u || fmt == 24u || fmt == 30u) lb = 1u;
+    else if (fmt == 6u || fmt == 14u || fmt == 50u || fmt == 7u || fmt == 54u || fmt == 25u || fmt == 31u || fmt == 36u) lb = 2u;
+    else if (fmt == 26u || fmt == 32u || fmt == 37u) lb = 3u;
+    else if (fmt == 38u) lb = 4u;
+    if (lb == 9u) { if (emw) out.push_back({ 0xFFFFFFFFu, fmt, a[2] }); return; }
+    for (uint32_t n = 0; n < 4; n++) {
+        if (!((emw >> n) & 1u) || idx + n >= cnt) continue;
+        float v[4] = { eM[n][0], eM[n][1], eM[n][2], eM[n][3] };
+        if (rbs) std::swap(v[0], v[2]);
+        uint32_t d[4] = { 0, 0, 0, 0 };
+        auto u = [](float f) { uint32_t r; memcpy(&r, &f, 4); return r; };
+        if (fmt == 38u) { d[0] = u(v[0]); d[1] = u(v[1]); d[2] = u(v[2]); d[3] = u(v[3]); }
+        else if (fmt == 37u) { d[0] = u(v[0]); d[1] = u(v[1]); }
+        else if (fmt == 36u) d[0] = u(v[0]);
+        else if (fmt == 6u || fmt == 14u || fmt == 50u) d[0] = mx_n_c(v[0], 8, sg, it) | (mx_n_c(v[1], 8, sg, it) << 8) | (mx_n_c(v[2], 8, sg, it) << 16) | (mx_n_c(v[3], 8, sg, it) << 24);
+        else if (fmt == 7u || fmt == 54u) d[0] = mx_n_c(v[0], 10, sg, it) | (mx_n_c(v[1], 10, sg, it) << 10) | (mx_n_c(v[2], 10, sg, it) << 20) | (mx_n_c(v[3], 2, sg, it) << 30);
+        else if (fmt == 26u) { d[0] = mx_n_c(v[0], 16, sg, it) | (mx_n_c(v[1], 16, sg, it) << 16); d[1] = mx_n_c(v[2], 16, sg, it) | (mx_n_c(v[3], 16, sg, it) << 16); }
+        else if (fmt == 25u) d[0] = mx_n_c(v[0], 16, sg, it) | (mx_n_c(v[1], 16, sg, it) << 16);
+        else if (fmt == 24u) d[0] = mx_n_c(v[0], 16, sg, it);
+        else if (fmt == 32u) { d[0] = mx_f16(v[0]) | (mx_f16(v[1]) << 16); d[1] = mx_f16(v[2]) | (mx_f16(v[3]) << 16); }
+        else if (fmt == 31u) d[0] = mx_f16(v[0]) | (mx_f16(v[1]) << 16);
+        else if (fmt == 30u) d[0] = mx_f16(v[0]);
+        else if (fmt == 10u) d[0] = mx_n_c(v[0], 8, sg, it) | (mx_n_c(v[1], 8, sg, it) << 8);
+        else if (fmt == 4u) d[0] = mx_n_c(v[0], 5, sg, it) | (mx_n_c(v[1], 6, sg, it) << 5) | (mx_n_c(v[2], 5, sg, it) << 11);
+        else d[0] = mx_n_c(v[0], 8, sg, it);
+        const uint32_t addr = base + ((idx + n) << lb);
+        if (lb >= 2u) {
+            const uint32_t nd = lb == 2u ? 1u : (lb == 3u ? 2u : 4u);
+            if (e == 4u && nd >= 2u) { std::swap(d[0], d[1]); std::swap(d[2], d[3]); }
+            if (e == 5u && nd == 4u) { std::swap(d[0], d[3]); std::swap(d[1], d[2]); }
+            for (uint32_t k = 0; k < nd; k++) out.push_back({ addr + 4u * k, mx_sw_c(d[k], e), 0xFFFFFFFFu });
+        } else {
+            const uint32_t sh = (addr & 3u) * 8u, m = lb == 0u ? 0xFFu : 0xFFFFu;
+            out.push_back({ addr & ~3u, (mx_sw_c(d[0], e) & m) << sh, m << sh });
+        }
+    }
+}
+// The copier's writes for these vertex indices (each plus the index offset), in the order the GPU's records would apply them per point.
+// Returns false when the draw isn't the shape this port knows (then the GPU does it).
+static bool mx_cpu_copier(const XShader* vs, const std::vector<uint32_t>* indices, uint32_t num, int32_t indexOffset, std::vector<MxWrite>& out) {
+    if (vs->vf.size() != 1 || vs->vf[0].stride != 16) return false;
+    const uint32_t slot = vs->vf[0].slot;
+    const uint32_t f0 = g_regs[R_FETCH + slot * 2], f1 = g_regs[R_FETCH + slot * 2 + 1];
+    if ((f0 & 3) != 3) return false;
+    const uint32_t stream = f0 & ~3u, endian = f1 & 3, words = (f1 >> 2) & 0xFFFFFF;
+    auto f = [](uint32_t x) { float r; memcpy(&r, &x, 4); return r; };
+    const float c6[4] = { f(g_regs[R_CONST + 24]), f(g_regs[R_CONST + 25]), f(g_regs[R_CONST + 26]), f(g_regs[R_CONST + 27]) };
+    const float c7x = f(g_regs[R_CONST + 28]);
+    const float c255[4] = { f(g_regs[R_CONST + 1020]), f(g_regs[R_CONST + 1021]), f(g_regs[R_CONST + 1022]), f(g_regs[R_CONST + 1023]) };
+    out.reserve(out.size() + (size_t)num * 16);
+    for (uint32_t i = 0; i < num; i++) {
+        const uint32_t vid = indices ? (*indices)[i] : i;
+        const int32_t vi = (int32_t)vid + indexOffset;
+        if ((uint64_t)(uint32_t)vi * 16 + 16 > words) return false;          // past the stream: the GPU's ring would hold something else
+        float r[9][4];
+        for (uint32_t k = 0; k < 8; k++) {
+            uint32_t w[2];
+            const uint32_t a = stream + (uint32_t)vi * 64u + k * 8u;
+            memcpy(w, phys(a), 8);
+            swap_block((uint8_t*)w, 8, endian);
+            const float fv[4] = { (float)(w[0] & 0xFFFFu), (float)(w[0] >> 16), (float)(w[1] & 0xFFFFu), (float)(w[1] >> 16) };
+            float* dst = r[8 - k];
+            dst[0] = fv[1]; dst[1] = fv[0]; dst[2] = fv[3]; dst[3] = fv[2];
+        }
+        float r0x = (float)vi;
+        r0x = r0x + (-c7x);
+        r0x = mx_m0(c255[3], r0x);
+        for (int half = 0; half < 2; half++) {
+            if (half) r0x = c255[2] + r0x;
+            const float eA[4] = { mx_m0(r0x, c255[0]) + c6[0], mx_m0(r0x, c255[1]) + c6[1], mx_m0(r0x, c255[0]) + c6[2], mx_m0(r0x, c255[0]) + c6[3] };
+            const float* src[4] = { r[half ? 4 : 8], r[half ? 3 : 7], r[half ? 2 : 6], r[half ? 1 : 5] };
+            float eM[4][4];
+            for (int n = 0; n < 4; n++) memcpy(eM[n], src[n], 16);
+            mx_cpu_put(eA, eM, 0xFu, out);
+        }
+    }
+    return true;
+}
+static std::vector<MxWrite> g_mxCpuExpect; static bool g_mxCpuHave = false;   // check mode: this draw's expected writes, for mx_finish
+static uint64_t g_mxCpuChecked = 0, g_mxCpuMismatch = 0, g_mxCpuDraws = 0;
 static void mx_bind() {
-    static const uint32_t zero[4] = {};
-    D3D11_BOX hb{ 0, 0, 0, 16, 1, 1 };
-    g_ctx->UpdateSubresource(g_mxBuf.Get(), 0, &hb, zero, 16, 16);
+    const uint32_t id = (uint32_t)g_mxPending.size();
+    if (id == 0) {                                                          // a new batch: count 0
+        const uint32_t hdr[4] = { 0, 0, 0, 0 };
+        D3D11_BOX hb{ 0, 0, 0, 16, 1, 1 };
+        g_ctx->UpdateSubresource(g_mxBuf.Get(), 0, &hb, hdr, 16, 16);
+    } else {                                                                // the same batch: only the draw's number
+        D3D11_BOX ib{ 4, 0, 0, 8, 1, 1 };
+        g_ctx->UpdateSubresource(g_mxBuf.Get(), 0, &ib, &id, 4, 4);
+    }
     ID3D11UnorderedAccessView* u = g_mxUav.Get(); UINT init = 0;
     g_ctx->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, 1, 1, &u, &init);
 }
-// After the draw: unbind, read the records back and write them into guest memory.
-static void mx_finish(uint64_t vsHash, uint32_t prim, uint32_t num) {
-    ID3D11UnorderedAccessView* nu = nullptr;
-    g_ctx->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, 1, 1, &nu, nullptr);
+// Whether memexport wrote any of [lo, hi) after epoch (this frame).
+static bool mx_wrote_since(uint64_t epoch, uint32_t lo, uint32_t hi) {
+    if (epoch == g_mxEpoch) return false;
+    if (g_mxRangesFrame != g_frame || g_mxRangesFull) return true;
+    for (const MxRange& r : g_mxRanges) if (r.epoch > epoch && r.lo < hi && lo < r.hi) return true;
+    return false;
+}
+// One memexport draw's writes are in guest memory: textures re-check (epoch), and the vertex cache learns the range (mx_wrote_since).
+static void mx_note_written(uint32_t lo, uint32_t hi, uint32_t applied) {
+    g_mxDraws++; g_mxWrites += applied;
+    if (!applied) return;
+    g_mxEpoch++;
+    if (g_mxRangesFrame != g_frame) { g_mxRanges.clear(); g_mxRangesFrame = g_frame; g_mxRangesFull = false; }
+    // Episode 1's start had 1,088 memexport draws in a frame, each writing the next 4 KB page: a write touching the last range joins it
+    // (with the newer epoch, which can only make the check stricter).
+    if (!g_mxRanges.empty() && lo <= g_mxRanges.back().hi && g_mxRanges.back().lo <= hi) {
+        MxRange& r = g_mxRanges.back(); r.lo = std::min(r.lo, lo); r.hi = std::max(r.hi, hi); r.epoch = g_mxEpoch;
+    } else if (g_mxRanges.size() < kMxRangesMax) g_mxRanges.push_back({ g_mxEpoch, lo, hi });
+    else g_mxRangesFull = true;
+}
+static void mx_flush_pending() {
+    if (g_mxPending.empty()) return;
+    const size_t nDraws = g_mxPending.size();
     D3D11_BOX hb{ 0, 0, 0, 16, 1, 1 };
     g_ctx->CopySubresourceRegion(g_mxStage.Get(), 0, 0, 0, 0, g_mxBuf.Get(), 0, &hb);
     D3D11_MAPPED_SUBRESOURCE ms;
-    if (FAILED(g_ctx->Map(g_mxStage.Get(), 0, D3D11_MAP_READ, 0, &ms))) return;
-    const uint32_t count = *(const uint32_t*)ms.pData;
-    g_ctx->Unmap(g_mxStage.Get(), 0);
+    uint32_t count = 0;
+    if (SUCCEEDED(g_ctx->Map(g_mxStage.Get(), 0, D3D11_MAP_READ, 0, &ms))) { count = *(const uint32_t*)ms.pData; g_ctx->Unmap(g_mxStage.Get(), 0); }
     const uint32_t n = std::min(count, kMxCap);
-    if (count > kMxCap) logf_once("mxcap", "memexport draw wrote %u records, more than the %u kept; the rest are lost", count, kMxCap);
-    uint32_t lo = 0xFFFFFFFFu, hi = 0, applied = 0;
+    if (count > kMxCap) logf_once("mxcap", "memexport batch wrote %u records, more than the %u kept; the rest are lost", count, kMxCap);
+    std::vector<uint32_t> lo(nDraws, 0xFFFFFFFFu), hi(nDraws, 0), applied(nDraws, 0);
     if (n) {
         D3D11_BOX rb{ 16, 0, 0, 16 + n * 16, 1, 1 };
         g_ctx->CopySubresourceRegion(g_mxStage.Get(), 0, 16, 0, 0, g_mxBuf.Get(), 0, &rb);
-        if (FAILED(g_ctx->Map(g_mxStage.Get(), 0, D3D11_MAP_READ, 0, &ms))) return;
-        const uint32_t* r = (const uint32_t*)((const uint8_t*)ms.pData + 16);
-        for (uint32_t i = 0; i < n; i++, r += 4) {
-            const uint32_t a = r[0], v = r[1], m = r[2];
-            if (a == 0xFFFFFFFFu) { logf_once(S("mxfmt%u", v).c_str(), "memexport to unsupported format %u (format word %08X)", v, m); continue; }
-            if (a >= 0x20000000u) { logf_once("mxaddr", "memexport address %08X outside physical memory", a); continue; }
-            uint32_t* p = (uint32_t*)phys(a);
-            *p = (*p & ~m) | (v & m);
-            lo = std::min(lo, a); hi = std::max(hi, a + 4); applied++;
+        if (SUCCEEDED(g_ctx->Map(g_mxStage.Get(), 0, D3D11_MAP_READ, 0, &ms))) {
+            const uint32_t* r = (const uint32_t*)((const uint8_t*)ms.pData + 16);
+            for (uint32_t i = 0; i < n; i++, r += 4) {                     // in order: later draws' writes land last, as on the console
+                const uint32_t a = r[0], v = r[1], m = r[2], d = r[3] < nDraws ? r[3] : (uint32_t)nDraws - 1;
+                if (a == 0xFFFFFFFFu) { logf_once(S("mxfmt%u", v).c_str(), "memexport to unsupported format %u (format word %08X)", v, m); continue; }
+                if (a >= 0x20000000u) { logf_once("mxaddr", "memexport address %08X outside physical memory", a); continue; }
+                uint32_t* p = (uint32_t*)phys(a);
+                *p = (*p & ~m) | (v & m);
+                lo[d] = std::min(lo[d], a); hi[d] = std::max(hi[d], a + 4); applied[d]++;
+            }
+            g_ctx->Unmap(g_mxStage.Get(), 0);
         }
-        g_ctx->Unmap(g_mxStage.Get(), 0);
     }
-    g_mxDraws++; g_mxWrites += applied;
-    if (applied) g_mxEpoch++;
+    for (size_t d = 0; d < nDraws; d++)                                     // the bounds the flushes relied on (mx_dst_bound) must hold
+        if (applied[d] && (lo[d] < g_mxPending[d].dstLo || hi[d] > g_mxPending[d].dstHi)) {
+            static int nb = 0;
+            if (nb++ < 20) fprintf(stderr, "[mx] bound missed: draw wrote %08X-%08X, bound %08X-%08X (frame %llu)\n", lo[d], hi[d], g_mxPending[d].dstLo, g_mxPending[d].dstHi, (unsigned long long)g_frame);
+        }
+    {   // ASURA_MXCPU=check: the CPU copier's writes against the GPU's, draw by draw (final value per address)
+        bool any = false; for (const auto& m : g_mxPending) any = any || m.checked;
+        if (any && n && SUCCEEDED(g_ctx->Map(g_mxStage.Get(), 0, D3D11_MAP_READ, 0, &ms))) {
+            const uint32_t* r = (const uint32_t*)((const uint8_t*)ms.pData + 16);
+            std::vector<std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>>> gpu(nDraws);
+            for (uint32_t i = 0; i < n; i++, r += 4) { const uint32_t d = r[3] < nDraws ? r[3] : (uint32_t)nDraws - 1; if (!g_mxPending[d].checked) continue;
+                auto& e = gpu[d][r[0]]; e.first = (e.first & ~r[2]) | (r[1] & r[2]); e.second |= r[2]; }
+            g_ctx->Unmap(g_mxStage.Get(), 0);
+            for (size_t d = 0; d < nDraws; d++) {
+                if (!g_mxPending[d].checked) continue;
+                std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> cpu;
+                for (const MxWrite& w : g_mxPending[d].expect) { auto& e = cpu[w.addr]; e.first = (e.first & ~w.mask) | (w.val & w.mask); e.second |= w.mask; }
+                g_mxCpuChecked++;
+                bool same = cpu.size() == gpu[d].size();
+                uint32_t badAddr = 0, gv = 0, cv = 0;
+                if (same) for (const auto& kv : cpu) { auto it = gpu[d].find(kv.first); if (it == gpu[d].end() || it->second != kv.second) { same = false; badAddr = kv.first; cv = kv.second.first; gv = it == gpu[d].end() ? 0xDEADDEADu : it->second.first; break; } }
+                if (!same) {
+                    g_mxCpuMismatch++;
+                    static int nl = 0;
+                    if (nl++ < 20) fprintf(stderr, "[mx] cpu check: frame %llu draw %zu differs: %zu CPU words, %zu GPU words; at %08X CPU %08X GPU %08X\n",
+                                           (unsigned long long)g_frame, d, cpu.size(), gpu[d].size(), badAddr, cv, gv);
+                }
+            }
+        }
+    }
+    {   // the batch's one condition: no draw read what an earlier draw of the batch wrote
+        uint64_t hz = 0;
+        for (size_t j = 1; j < nDraws; j++)
+            for (size_t i = 0; i < j; i++)
+                if (applied[i] && g_mxPending[j].srcLo < hi[i] && lo[i] < g_mxPending[j].srcHi) { hz++; break; }
+        if (hz) {
+            g_mxHazards += hz;
+            static int nl = 0;
+            if (nl++ < 20) fprintf(stderr, "[mx] hazard: in a batch of %zu memexport draws at frame %llu, %llu read memory an earlier one wrote (their results may be stale; ASURA_MXSYNC=1 reads back after every draw)\n",
+                                   nDraws, (unsigned long long)g_frame, (unsigned long long)hz);
+        }
+    }
     static const bool kLog = getenv("ASURA_MXLOG") != nullptr;
-    if (g_mxDraws <= 20 || kLog)
-        fprintf(stderr, "[mx] f=%llu vs=%016llX prim=%u num=%u dwords=%u range=%08X-%08X\n", (unsigned long long)g_frame, (unsigned long long)vsHash, prim, num, applied, applied ? lo : 0, hi);
+    for (size_t d = 0; d < nDraws; d++) {
+        mx_note_written(lo[d], hi[d], applied[d]);
+        if (g_mxDraws <= 20 || kLog)
+            fprintf(stderr, "[mx] f=%llu vs=%016llX prim=%u num=%u dwords=%u range=%08X-%08X src=%08X-%08X batch=%zu\n", (unsigned long long)g_frame, (unsigned long long)g_mxPending[d].vsHash,
+                    g_mxPending[d].prim, g_mxPending[d].num, applied[d], applied[d] ? lo[d] : 0, hi[d], g_mxPending[d].srcLo, g_mxPending[d].srcHi, nDraws);
+    }
+    g_mxBatches++; g_mxBatchDraws += nDraws; g_mxLongestBatch = std::max<uint64_t>(g_mxLongestBatch, nDraws);
+    g_mxPending.clear(); g_mxPendingEst = 0;
+}
+void mx_flush_pending_fwd() { mx_flush_pending(); }
+// The most a memexport draw can write, from its shader constants, without reading anything back. The texture pool's copier
+// (vs 32F7068C769B5B04) builds eA as index * c255 + c6: with c255.x = 0 the base (eA.x), format (eA.z) and element count (eA.w) are
+// c6's, and mx_flush never writes past the count. Anything else: unknown (the draw is applied at once, as without batching).
+static bool mx_dst_bound(uint64_t vsHash, uint32_t& lo, uint32_t& hi) {
+    if (vsHash != 0x32F7068C769B5B04ull || g_mxVidHi < g_mxVidLo) return false;
+    auto f = [](uint32_t u) { float x; memcpy(&x, &u, 4); return x; };
+    const uint32_t* c6 = &g_regs[R_CONST + 6 * 4];
+    const uint32_t* c7 = &g_regs[R_CONST + 7 * 4];
+    const uint32_t* c255 = &g_regs[R_CONST + 255 * 4];
+    if (f(c255[0]) != 0.0f) return false;                                   // eA.x must be c6.x: one base
+    const uint32_t ax = c6[0], az = c6[2], aw = c6[3];
+    if ((ax >> 30) != 1u || (az >> 23) != 0x96u || (aw >> 23) != 0x96u) return false;
+    const uint32_t base = (ax & 0x3FFFFFFFu) << 2, cnt = aw & 0x7FFFFFu, fmt = (az >> 8) & 63u;
+    uint32_t lb = 9;
+    if (fmt == 2 || fmt == 8 || fmt == 9) lb = 0;
+    else if (fmt == 4 || fmt == 10 || fmt == 24 || fmt == 30) lb = 1;
+    else if (fmt == 6 || fmt == 14 || fmt == 50 || fmt == 7 || fmt == 54 || fmt == 25 || fmt == 31 || fmt == 36) lb = 2;
+    else if (fmt == 26 || fmt == 32 || fmt == 37) lb = 3;
+    else if (fmt == 38) lb = 4;
+    if (lb == 9) return false;
+    // the shader: r = (vertex + offset - c7.x) * c255.w; exports at eA.y = r * c255.y + c6.y (then r + c255.z), elements index + 0..4
+    double mn = 1e300, mx = -1e300;
+    for (int64_t v : { g_mxVidLo, g_mxVidHi })
+        for (double add : { 0.0, (double)f(c255[2]) }) {
+            const double r = ((double)v - f(c7[0])) * f(c255[3]) + add;
+            const double e = r * f(c255[1]) + f(c6[1]) - 8388608.0;
+            mn = std::min(mn, e); mx = std::max(mx, e);
+        }
+    if (!(mn > -2.0 && mx < 16777216.0)) return false;
+    const int64_t first = std::max<int64_t>(0, (int64_t)std::floor(mn) - 1), last = std::min<int64_t>((int64_t)cnt, (int64_t)std::ceil(mx) + 6);
+    if (last <= first) { lo = hi = base; return true; }
+    const uint64_t a = (uint64_t)base + ((uint64_t)first << lb), b = (uint64_t)base + ((uint64_t)last << lb) + 4;
+    if (b > 0x20000000ull) return false;
+    lo = (uint32_t)a & ~3u; hi = (uint32_t)b;
+    return true;
+}
+// After the draw: unbind the record buffer and add the draw to the batch (flushed at once with ASURA_MXSYNC=1, or when the batch gets large).
+static void mx_finish(uint64_t vsHash, uint32_t prim, uint32_t num) {
+    ID3D11UnorderedAccessView* nu = nullptr;
+    g_ctx->OMSetRenderTargetsAndUnorderedAccessViews(D3D11_KEEP_RENDER_TARGETS_AND_DEPTH_STENCIL, nullptr, nullptr, 1, 1, &nu, nullptr);
+    uint32_t dLo = 0, dHi = 0;
+    const bool bounded = mx_dst_bound(vsHash, dLo, dHi);
+    g_mxPending.push_back({ g_mxSrcLo, g_mxSrcHi, prim, num, vsHash, bounded ? dLo : 0u, bounded ? dHi : 0xFFFFFFFFu });
+    if (g_mxCpuHave) { g_mxPending.back().expect.swap(g_mxCpuExpect); g_mxPending.back().checked = true; g_mxCpuHave = false; }
+    g_mxPendingEst += (uint64_t)num * 40;                                   // at most 5 exports of up to 4 dwords, twice (generous)
+    static const bool kSync = getenv("ASURA_MXSYNC") != nullptr;
+    if (kSync || !bounded || g_mxPending.size() >= 4096 || g_mxPendingEst >= kMxCap / 2) mx_flush_pending();
 }
 
 static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBase, uint32_t dmaSize);
@@ -3810,8 +4170,9 @@ static XShader* cur_ps(uint32_t paramGen) {
     if (!s || gen != g_psGen || pg != paramGen) { s = build_shader(g_psCode, false, paramGen); gen = g_psGen; pg = paramGen; }
     return s;
 }
-// ASURA_DRAWPROF=1: time per phase of issue_draw, summed per frame and logged every 300 frames as [drawprof] (ms per frame).
-static const bool kDrawProf = getenv("ASURA_DRAWPROF") != nullptr;
+// ASURA_DRAWPROF=1: time per phase of issue_draw, summed per frame and logged every 300 frames as [drawprof] (ms per frame). Also on with --log,
+// for the phase breakdown in each [hitch] line (a few timer reads per draw, about 0.3 ms a frame).
+static const bool kDrawProf = getenv("ASURA_DRAWPROF") != nullptr || bcr2_log_requested();
 static double g_dp[10] = {}, g_dpFrame[10] = {};                            // g_dpFrame: this frame only, for a [hitch] line
 static LARGE_INTEGER g_dpLast;
 static const char* const kDpNames[10] = { "setup", "shaders", "targets", "indices", "vertices", "textures", "constants", "state", "-", "call+tail" };
@@ -3849,7 +4210,7 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
                 g_regs[R_COLOR_MASK], g_regs[R_DEPTHCONTROL], g_regs[R_VTE_CNTL], (unsigned long long)g_vsHash, (unsigned long long)g_psHash);
     }
     watch_surface("before draw/resolve");
-    if (edram == 6) { PerfScope perfRes(g_tResolve); do_resolve(); watch_surface("after resolve"); return; }
+    if (edram == 6) { if (!g_mxPending.empty()) { g_mxFlushOp[0xF0]++; mx_flush_pending(); } PerfScope perfRes(g_tResolve); do_resolve(); watch_surface("after resolve"); return; }   // batched memexport first (mx_finish)
     PerfScope perfDraw(g_tDraw);
     DpScope dpScope;
     WorstDraw worstDraw(num);
@@ -3894,6 +4255,7 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
     g_vsHash = (uint32_t)((unsigned long long)vs->hash >> 32);
     // A memexport draw: run its vertex shader once per vertex, writing guest memory, with no render target and no pixel shader.
     const bool mx = vs->memexport && mx_ready();
+    // (a batched memexport is applied when this draw reads memory it may write: vertex streams, indices, textures; mx_flush_if_overlaps)
     if (vs->memexport && !mx) return;
     if (g_shotRingSize > 0) {   // the draw ring: what was drawn in each of the last frames, saved beside the F9 images
         const uint32_t vf0 = vs->vf.empty() ? 0 : (g_regs[R_FETCH + vs->vf[0].slot * 2] & ~3u);
@@ -4026,6 +4388,7 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
         idx.resize(num);
         uint32_t endian = dmaSize >> 30;
         if (srcSel == 0) {
+            mx_flush_if_overlaps(dmaBase & ~3u, (dmaBase & ~3u) + num * (idx32 ? 4u : 2u) + 4u, 0xF2);
             const uint8_t* src = phys(idx32 ? (dmaBase & ~3u) : (dmaBase & ~1u));
             if (idx32) for (uint32_t i = 0; i < num; i++) {
                 uint32_t v = ((const uint32_t*)src)[i];
@@ -4050,6 +4413,36 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
         }
     } else { minI = 0; maxI = num - 1; }
     if (minI > maxI) return;
+    if (mx && vs->hash == 0x32F7068C769B5B04ull && mx_cpu_mode()) {       // the texture pool's copier on the CPU (mx_cpu_copier)
+        const int32_t ioff = sext((int32_t)(g_regs[R_INDX_OFFSET] & 0xFFFFFF), 24);
+        if (!vs->vf.empty()) {
+            const uint32_t sa = g_regs[R_FETCH + vs->vf[0].slot * 2] & ~3u;
+            const uint32_t sLo = sa + (uint32_t)((int64_t)minI + ioff) * 64u, sHi = sa + (uint32_t)((int64_t)maxI + ioff + 1) * 64u;
+            mx_flush_if_overlaps(sLo, sHi, 0xF3);                           // its source as the GPU would read it: pending writes first
+        }
+        std::vector<MxWrite> w;
+        if (mx_cpu_copier(vs, hasIdx ? &idx : nullptr, num, ioff, w)) {
+            if (mx_cpu_mode() == 2) {
+                uint32_t lo = 0xFFFFFFFFu, hi = 0;
+                for (const MxWrite& x : w) if (x.addr != 0xFFFFFFFFu && x.addr < 0x20000000u) { lo = std::min(lo, x.addr); hi = std::max(hi, x.addr + 4); }
+                if (hi > lo) mx_flush_if_overlaps(lo, hi, 0xF5);              // earlier GPU writes to the same place land first
+                uint32_t applied = 0;
+                for (const MxWrite& x : w) {
+                    if (x.addr == 0xFFFFFFFFu) { logf_once(S("mxfmt%u", x.val).c_str(), "memexport to unsupported format %u (format word %08X)", x.val, x.mask); continue; }
+                    if (x.addr >= 0x20000000u) { logf_once("mxaddr", "memexport address %08X outside physical memory", x.addr); continue; }
+                    uint32_t* p = (uint32_t*)phys(x.addr);
+                    *p = (*p & ~x.mask) | (x.val & x.mask);
+                    applied++;
+                }
+                mx_note_written(lo, hi, applied);
+                g_mxCpuDraws++;
+                static int nl = 0;
+                if (nl++ < 3) fprintf(stderr, "[mx] copier on the CPU: frame %llu, %u points, %u words to %08X-%08X\n", (unsigned long long)g_frame, num, applied, applied ? lo : 0, hi);
+                return;                                                     // no draw, upload or readback
+            }
+            g_mxCpuExpect.swap(w); g_mxCpuHave = true;                      // check mode: compared at the flush
+        }
+    }
 
     // ---- topology / conversion to something D3D11 can draw ----
     D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -4100,7 +4493,7 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
     // Streams already copied into the current ring buffer this frame are reused: instanced fleets draw the same 1-2 MB stream hundreds of
     // times a frame, and copying (and byte-swapping) it for each draw made the zoom-out at the start of episode 1 run at 20 fps.
     // An entry holds while the ring buffer is the same one, no memexport wrote memory, and a sampled checksum of the guest data still matches.
-    struct VbCached { uint32_t off = 0, size = 0, sum = 0; uint64_t gen = ~0ull, frame = ~0ull, epoch = 0; };
+    struct VbCached { uint32_t off = 0, size = 0, sum = 0, addr = 0; uint64_t serial = 0, frame = ~0ull, epoch = 0; };
     static std::unordered_map<uint64_t, VbCached> vbCache;
     static uint64_t vbCacheFrame = ~0ull;
     if (vbCacheFrame != g_frame) { vbCache.clear(); vbCacheFrame = g_frame; }  // entries only live for their frame
@@ -4113,6 +4506,7 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
         return h;
     };
     struct VbPlan { uint32_t slot, addr, endian, size; uint64_t first, key; uint32_t sum; const VbCached* hit; };
+    ID3D11ShaderResourceView* drawVbSrv = nullptr;                          // the ring this draw reads, when not the current one
     VbPlan plan[32]; int nPlan = 0;
     {   // All of a draw's streams must land in the same ring buffer: the draw binds one. vb_alloc moves to the next buffer when the current one
         // is full, and when that happened between two streams, the earlier stream was read from the new buffer at its old offset: one draw in one
@@ -4133,24 +4527,51 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
             // the indices missed those, and the shader read whatever sat nearby in the ring: stray black geometry and heavy flicker, even with a still camera.
             // BCR2_VBRANGE restores the narrow upload, for comparison.
             static const bool kVbRange = getenv("ASURA_VBRANGE") != nullptr;
-            if (!kVbRange) { first = 0; last = avail; }
+            // Except memexport draws: the texture pool's copier (vs 32F7068C769B5B04) reads 64 bytes at exactly its point's index, so the index
+            // range is what it reads. Uploading its whole source stream (up to 4 MB) for each 4 KB page moved, and again after each move
+            // invalidated it, copied 3.3 GB at episode 1's start and 9.3 GB at the cut to Mithra. ASURA_MXWHOLEVB=1: whole streams again.
+            static const bool kMxWhole = getenv("ASURA_MXWHOLEVB") != nullptr;
+            if (!kVbRange && !(vs->memexport && !kMxWhole)) { first = 0; last = avail; }
             uint32_t size = (uint32_t)std::min<uint64_t>(last - first + 64, kVbRingSize / 2);
             if ((first + size) > avail) size = (uint32_t)(avail - first);
             if (size == 0 || nPlan >= 32) continue;
             VbPlan& p = plan[nPlan++];
             p.slot = u.slot; p.addr = addr; p.endian = endian; p.size = size; p.first = first;
             p.key = ((uint64_t)(addr + (uint32_t)first) << 32) ^ ((uint64_t)size << 2) ^ endian;
+            mx_flush_if_overlaps(addr + (uint32_t)first, addr + (uint32_t)first + size, 0xF3);   // a pending memexport may write this stream
             p.sum = kNoVbCache ? 0 : vb_sum(phys(addr + (uint32_t)first), size);
             p.hit = nullptr;
             if (!kNoVbCache) {
                 auto it = vbCache.find(p.key);
-                if (it != vbCache.end() && it->second.gen == g_vbGen && it->second.frame == g_frame && it->second.epoch == g_mxEpoch && it->second.size == size && it->second.sum == p.sum)
+                if (it != vbCache.end() && vb_ring_srv(it->second.serial) && it->second.frame == g_frame && !mx_wrote_since(it->second.epoch, it->second.addr, it->second.addr + size) && it->second.size == size && it->second.sum == p.sum)
                     p.hit = &it->second;
+                else if (it != vbCache.end() && it->second.frame == g_frame) {
+                    if (!vb_ring_srv(it->second.serial)) g_vbMissRing += size;
+                    else if (mx_wrote_since(it->second.epoch, it->second.addr, it->second.addr + size)) g_vbMissMoved += size;
+                    else g_vbMissChanged += size;
+                }
             }
             if (!p.hit) missBytes += align_up(size, 16);
         }
-        if (missBytes && vb_reserve(missBytes)) for (int i = 0; i < nPlan; i++) plan[i].hit = nullptr;   // a fresh buffer: copy everything again
+        // All of the draw's streams already in one ring (any ring still holding them): bind that one, copy nothing.
+        drawVbSrv = nullptr;
+        if (!missBytes && nPlan) {
+            const uint64_t s0 = plan[0].hit->serial; bool same = true;
+            for (int i = 1; i < nPlan; i++) same = same && plan[i].hit->serial == s0;
+            if (same) drawVbSrv = vb_ring_srv(s0);
+        }
+        if (!drawVbSrv) {   // otherwise into the current ring: streams held only by another ring are copied again
+            const uint64_t cur = g_vbRingSerial[g_vbIndex];
+            for (int i = 0; i < nPlan; i++) if (plan[i].hit && plan[i].hit->serial != cur) { plan[i].hit = nullptr; missBytes += align_up(plan[i].size, 16); }
+            if (missBytes && vb_reserve(missBytes)) for (int i = 0; i < nPlan; i++) plan[i].hit = nullptr;   // a fresh buffer: copy everything again
+        }
     }
+    if (vs->memexport) {                                                    // its source range and indices, for the batch (mx_finish)
+        g_mxSrcLo = 0xFFFFFFFFu; g_mxSrcHi = 0;
+        g_mxVidLo = (int64_t)minI + indexOffset; g_mxVidHi = (int64_t)maxI + indexOffset;
+        for (int i = 0; i < nPlan; i++) { g_mxSrcLo = std::min(g_mxSrcLo, plan[i].addr + (uint32_t)plan[i].first); g_mxSrcHi = std::max(g_mxSrcHi, plan[i].addr + (uint32_t)plan[i].first + plan[i].size); }
+    }
+
     for (int pi = 0; pi < nPlan; pi++) {
         const VbPlan& p = plan[pi];
         if (p.hit) { cb.vfo[p.slot] = p.hit->off - (uint32_t)p.first; continue; }
@@ -4173,7 +4594,8 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
         }
         vb_commit(off, size, ptr);
         cb.vfo[u.slot] = off - (uint32_t)first;
-        if (!kNoVbCache) { VbCached& e = vbCache[p.key]; e.off = off; e.size = size; e.sum = p.sum; e.gen = g_vbGen; e.frame = g_frame; e.epoch = g_mxEpoch; }
+        if (!vbCache.count(p.key)) { g_vbFrameDistinct += size; g_vbFrameBiggest = std::max<uint64_t>(g_vbFrameBiggest, size); }   // [hitch] vbdistinct
+        if (!kNoVbCache) { VbCached& e = vbCache[p.key]; e.off = off; e.size = size; e.sum = p.sum; e.serial = g_vbRingSerial[g_vbIndex]; e.frame = g_frame; e.epoch = g_mxEpoch; e.addr = addr + (uint32_t)first; }
     }
 
     DP(4);
@@ -4346,7 +4768,7 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
         for (auto& u : vs->tex) bind_tex(u);
         memcpy(vsr, srvs, sizeof(srvs)); memcpy(vsm, samps, sizeof(samps));
         g_ctx->VSSetShaderResources(0, 32, vsr);
-        ID3D11ShaderResourceView* vbs[1] = { g_vbSrv.Get() };
+        ID3D11ShaderResourceView* vbs[1] = { drawVbSrv ? drawVbSrv : g_vbSrv.Get() };
         g_ctx->VSSetShaderResources(64, 1, vbs);
         g_ctx->VSSetSamplers(0, 16, vsm);
         g_ctx->PSSetShaderResources(0, 32, psKeep);
@@ -4532,6 +4954,10 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
         PerfScope t(g_sCall); g_ctx->Draw(drawCount, 0);
     }
     if (mx) mx_finish(vs->hash, prim, drawCount);
+    if (drawVbSrv) {                                                       // read from an older ring: its "finished" mark moves after this draw
+        for (int i = 0; i < g_vbRingCount; i++)
+            if (g_vbSrvs[i].Get() == drawVbSrv && i != g_vbIndex) { g_ctx->End(g_vbDone[i].Get()); g_vbUsed[i] = true; }
+    }
     {   // BCR2_DRAWPRINT=<surface info hex>, with BCR2_PROBEQLIGHT: a fingerprint of each draw to that target, to compare a frame's draws against another frame's
         static const char* kPrint = getenv("ASURA_DRAWPRINT");
         static const uint32_t kPrintSurf = kPrint ? (uint32_t)strtoul(kPrint, nullptr, 16) : 0;
@@ -5191,6 +5617,82 @@ static void save_shot(ID3D11Texture2D* st, const D3D11_TEXTURE2D_DESC& d, uint64
     }
     g_ctx->Unmap(st, 0);
 }
+// Saving pictures without stalling the game. A capture used to read each copy back at once (waiting for the GPU to finish the frame) and write an
+// 8 MB BMP before the next frame: an F9 burst (every third frame for 180) made about 60 frames late, which looked like the very drops being captured.
+// Now the copy is read back a few frames later, when the GPU is done with it, and the file is written on a worker thread.
+struct ShotPixels { std::vector<uint8_t> px; uint32_t w = 0, h = 0, pitch = 0; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN; std::string path; };
+static std::mutex g_shotWriteLock; static std::condition_variable g_shotWriteCv; static std::deque<ShotPixels> g_shotWrites;
+static std::atomic<int> g_shotWritesBusy{0};
+static void shot_writer() {
+    for (;;) {
+        ShotPixels s;
+        { std::unique_lock<std::mutex> lk(g_shotWriteLock); g_shotWriteCv.wait(lk, [] { return !g_shotWrites.empty(); }); s = std::move(g_shotWrites.front()); g_shotWrites.pop_front(); }
+        if (FILE* f = fopen(s.path.c_str(), "wb")) {
+            BITMAPFILEHEADER fh{}; BITMAPINFOHEADER ih{};
+            fh.bfType = 0x4D42; fh.bfOffBits = sizeof(fh) + sizeof(ih); fh.bfSize = fh.bfOffBits + s.w * s.h * 4;
+            ih.biSize = sizeof(ih); ih.biWidth = s.w; ih.biHeight = -(LONG)s.h; ih.biPlanes = 1; ih.biBitCount = 32; ih.biCompression = BI_RGB;
+            fwrite(&fh, sizeof(fh), 1, f); fwrite(&ih, sizeof(ih), 1, f);
+            std::vector<uint8_t> row(s.w * 4);
+            for (uint32_t y = 0; y < s.h; y++) {
+                const uint8_t* src = s.px.data() + (size_t)y * s.pitch;
+                for (uint32_t x = 0; x < s.w; x++) { uint8_t r, g, b; back_px(src + x * 4, s.fmt, r, g, b); row[x * 4] = b; row[x * 4 + 1] = g; row[x * 4 + 2] = r; row[x * 4 + 3] = 255; }
+                fwrite(row.data(), 1, row.size(), f);
+            }
+            fclose(f);
+        }
+        g_shotWritesBusy--;
+    }
+}
+// A mapped staging texture's pixels to the writer (the copy out is a memcpy; conversion and the file happen there).
+static void write_mapped_async(const D3D11_MAPPED_SUBRESOURCE& ms, const D3D11_TEXTURE2D_DESC& d, const std::string& path) {
+    static std::once_flag once; std::call_once(once, [] { std::thread(shot_writer).detach(); });
+    ShotPixels s; s.w = d.Width; s.h = d.Height; s.pitch = d.Width * 4; s.fmt = d.Format; s.path = path;
+    s.px.resize((size_t)s.pitch * s.h);
+    for (uint32_t y = 0; y < s.h; y++) memcpy(s.px.data() + (size_t)y * s.pitch, (const uint8_t*)ms.pData + (size_t)y * ms.RowPitch, s.pitch);
+    g_shotWritesBusy++;
+    { std::lock_guard<std::mutex> lk(g_shotWriteLock); g_shotWrites.push_back(std::move(s)); }
+    g_shotWriteCv.notify_one();
+}
+// For a copy that must be read now (the F9 ring reuses its slots): waits for the GPU, but the file is still written elsewhere.
+static void save_shot_async(ID3D11Texture2D* st, const D3D11_TEXTURE2D_DESC& d, uint64_t frame, const char* dir) {
+    D3D11_MAPPED_SUBRESOURCE ms; if (FAILED(g_ctx->Map(st, 0, D3D11_MAP_READ, 0, &ms))) return;
+    write_mapped_async(ms, d, std::string(dir) + S("\\shot_%06llu.bmp", (unsigned long long)frame));
+    g_ctx->Unmap(st, 0);
+}
+struct PendingShot { ComPtr<ID3D11Texture2D> st; D3D11_TEXTURE2D_DESC d{}; uint64_t frame = 0; std::string path; };
+static std::deque<PendingShot> g_pendingShots;
+static std::vector<ComPtr<ID3D11Texture2D>> g_shotPool;                    // staging copies of the back buffer, reused
+// Copy the back buffer now; read back and saved a few frames later (pump_shots).
+static void queue_shot(const std::string& path) {
+    D3D11_TEXTURE2D_DESC d; g_backTex->GetDesc(&d);
+    d.BindFlags = 0; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MiscFlags = 0;
+    ComPtr<ID3D11Texture2D> st;
+    while (!g_shotPool.empty() && !st) {
+        ComPtr<ID3D11Texture2D> t = std::move(g_shotPool.back()); g_shotPool.pop_back();
+        D3D11_TEXTURE2D_DESC td; t->GetDesc(&td);
+        if (td.Width == d.Width && td.Height == d.Height && td.Format == d.Format) st = std::move(t);
+    }
+    if (!st && FAILED(g_dev->CreateTexture2D(&d, nullptr, &st))) return;
+    g_ctx->CopyResource(st.Get(), g_backTex.Get());
+    g_pendingShots.push_back({ st, d, g_frame, path });
+}
+static void pump_shots() {
+    while (!g_pendingShots.empty()) {
+        PendingShot& p = g_pendingShots.front();
+        const bool old = g_frame >= p.frame + 3;                            // after this long, wait for it rather than let copies pile up
+        D3D11_MAPPED_SUBRESOURCE ms;
+        HRESULT hr = g_ctx->Map(p.st.Get(), 0, D3D11_MAP_READ, old ? 0 : D3D11_MAP_FLAG_DO_NOT_WAIT, &ms);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return;
+        if (SUCCEEDED(hr)) { write_mapped_async(ms, p.d, p.path); g_ctx->Unmap(p.st.Get(), 0); }
+        if (g_shotPool.size() < 8) g_shotPool.push_back(std::move(p.st));
+        g_pendingShots.pop_front();
+    }
+}
+static uint64_t g_ringSavedFrame = ~0ull;                                   // the F9 ring's dump (a stall of its own) happened in this frame
+static uint64_t g_hitchShotFrame = ~0ull;                                    // [hitch]: save this frame's picture
+// Whether pictures are being taken now, so a slow frame can be told apart from one the capture slowed ([hitch] capture=1).
+static bool shots_capturing() { return g_shotBurstLeft.load() > 0 || !g_pendingShots.empty() || g_ringSavedFrame + 2 >= g_frame; }
+
 // BCR2_SHOTRING=n with BCR2_SHOTDIR: keep the last n images, every frame, in memory. F9 saves them ASURA_SHOTRINGAFTER frames later (default 45),
 // so a one-frame glitch seen just before the press is inside.
 // BCR2_SHOTRINGAT=frame does the same as pressing F9 at that frame, for testing.
@@ -5276,7 +5778,8 @@ static void shot_ring() {
         const std::string dirS = capture_session_dir(g_frame); const char* dir = dirS.c_str();
         draw_ring_dump(dir);
         static const bool kNoImg = getenv("ASURA_SHOTRINGNOIMG") != nullptr;   // only the draw list (many captures, little disk)
-        if (!kNoImg) for (int i = 0; i < kN; i++) { const int k = (next + i) % kN; if (frames[k] != ~0ull) { save_shot(tex[k].Get(), d, frames[k], dir); saved++; } }
+        if (!kNoImg) for (int i = 0; i < kN; i++) { const int k = (next + i) % kN; if (frames[k] != ~0ull) { save_shot_async(tex[k].Get(), d, frames[k], dir); saved++; } }
+        g_ringSavedFrame = g_frame;
         QueryPerformanceCounter(&b);
         fprintf(stderr, "[capture] frame %llu: saved the previous %d images in %.1f s\n", (unsigned long long)g_frame, saved, (double)(b.QuadPart - a.QuadPart) * g_perfTicksToMs / 1000.0);
         void input_clock_pause(uint64_t ms);
@@ -5360,6 +5863,16 @@ static void write_shot() {
     video_capture();
     take_screenshot_if_wanted();
     if (!g_logging) return;
+    pump_shots();                                                           // earlier copies, read back now that the GPU is done with them
+    {   // ASURA_SHOTBURSTAT=<frame>: the F9 burst (no ring) at that frame, for testing a capture's own cost
+        static const uint64_t kAt = getenv("ASURA_SHOTBURSTAT") ? _strtoui64(getenv("ASURA_SHOTBURSTAT"), nullptr, 10) : 0;
+        if (kAt && g_frame == kAt && g_shotRingSize == 0) { g_shotBurstLeft = 180; g_shotStep = 3; fprintf(stderr, "[capture] burst started at frame %llu (ASURA_SHOTBURSTAT)\n", (unsigned long long)g_frame); }
+    }
+    if (g_frame == g_hitchShotFrame) {                                      // the frame after a long hitch ([hitch]): what was on screen
+        const std::string dir = exe_dir() + "\\_debug_capture";
+        CreateDirectoryA(dir.c_str(), nullptr); CreateDirectoryA((dir + "\\hitches").c_str(), nullptr);
+        queue_shot(dir + S("\\hitches\\hitch_%06llu.bmp", (unsigned long long)(g_frame - 1)));
+    }
     if (g_shotRingSize > 0) shot_ring();
     static const char* envDir = getenv("ASURA_SHOTDIR");                       // set: a frame every BCR2_SHOTEVERY (default 60) goes there as well
     static const int every = envDir ? (getenv("ASURA_SHOTEVERY") ? std::max(atoi(getenv("ASURA_SHOTEVERY")), 1) : 60) : 0;
@@ -5396,11 +5909,7 @@ static void write_shot() {
         burstDir.clear(); if (!every || (g_frame % every) != 0 || !inRange) return;
     }
     const char* dir = burst ? burstDir.c_str() : envDir;
-    D3D11_TEXTURE2D_DESC d; g_backTex->GetDesc(&d);
-    d.BindFlags = 0; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MiscFlags = 0;
-    ComPtr<ID3D11Texture2D> st; if (FAILED(g_dev->CreateTexture2D(&d, nullptr, &st))) return;
-    g_ctx->CopyResource(st.Get(), g_backTex.Get());
-    save_shot(st.Get(), d, g_frame, dir);
+    queue_shot(std::string(dir) + S("\\shot_%06llu.bmp", (unsigned long long)g_frame));   // read back and written later: no stall here
 }
 
 // BCR2_DUMPFRAME=n with BCR2_SHOTDIR: log frame n's draws and resolves, then write each resolved surface as a BMP.
@@ -5603,6 +6112,7 @@ static void do_swap(uint32_t front) {
     }
     { void options_frame(); options_frame(); }                              // Graphics Options menu input (options.cpp)
     LARGE_INTEGER swapStart; QueryPerformanceCounter(&swapStart);
+    g_lastLeftOut = g_drawsLeftOut;
     if (g_drawsLeftOut) {
         fprintf(stderr, "[shader] frame=%llu left out %llu draws waiting on a compile (vs %llu, ps %llu), waited %.1f ms\n", (unsigned long long)g_frame, (unsigned long long)g_drawsLeftOut, (unsigned long long)g_leftOutVs, (unsigned long long)g_leftOutPs, g_compileWaitMs);
         g_drawsLeftOut = g_leftOutVs = g_leftOutPs = 0;
@@ -5795,12 +6305,51 @@ static void do_swap(uint32_t front) {
                             (w0 >= pW0 ? w0 - pW0 : w0) * g_perfTicksToMs, (w1 >= pW1 ? w1 - pW1 : w1) * g_perfTicksToMs, (w2 >= pW2 ? w2 - pW2 : w2) * g_perfTicksToMs,
                             (unsigned long long)(g_nCompiles.load() - pCompiles), (unsigned long long)(g_nUploads - pUploads), (unsigned long long)((g_upBytes - pUpBytes) / 1024), worstDraw, (unsigned long long)g_worstVs, g_worstNum, g_worstSurf, g_wCb, g_wVb, g_wIb, g_wCall, g_wRt, g_swPrep, g_swHold, g_swTrack);
             }
-            if (ms > 100.0 && kDrawProf) {                                   // a visible hitch: where the draw time went, by phase
-                std::string s = S("[hitch] frame=%llu ms=%.1f draws=%llu", (unsigned long long)g_frame, ms, (unsigned long long)g_drawsFrame);
-                for (int k = 0; k < 10; k++) if (k != 8) s += S(" %s=%.1f", kDpNames[k], g_dpFrame[k]);
-                fprintf(stderr, "%s\n", s.c_str());
+            {   // [hitch]: every frame later than 1.5 frames of the target rate (ASURA_HITCHMS=<ms>), with --log. One line saying where the time went:
+                // the draw phases (the profiler is on with --log), texture conversion and uploads, compiles, resolves, present, the swap's own work
+                // (prep), waits on the game, what none of those account for (other: the game's own threads), and the game's file reads that frame.
+                // capture=1 marks frames slowed by an F9 capture. Hitches of ASURA_HITCHSHOTMS (default 150) or more also save a picture of
+                // the next frame, _debug_capture\hitches\hitch_<frame>.bmp (40 at most).
+                static const double kHitchMs = getenv("ASURA_HITCHMS") ? atof(getenv("ASURA_HITCHMS")) : 1.5 * 1000.0 / std::max(settings_target_fps(), 1);
+                static const double kShotMs = getenv("ASURA_HITCHSHOTMS") ? atof(getenv("ASURA_HITCHSHOTMS")) : 150.0;
+                uint64_t ioReads = 0, ioBytes = 0; double ioMs = 0; std::string level;
+                io_frame_stats(ioReads, ioBytes, ioMs, level);
+                uint64_t peEvents = 0; double peHostMs = 0;
+                ue_event_stats(peEvents, peHostMs);
+                if (g_logging && ms > kHitchMs && g_frame > 300 && !g_progShown) {
+                    const double dDraw = g_tDraw >= pD ? g_tDraw - pD : g_tDraw, dTex = g_tTex >= pT ? g_tTex - pT : g_tTex;
+                    const double dRes = g_tResolve >= pR ? g_tResolve - pR : g_tResolve, dPres = g_tPresent >= pP ? g_tPresent - pP : g_tPresent;
+                    const double waits = ((w0 >= pW0 ? w0 - pW0 : w0) + (w1 >= pW1 ? w1 - pW1 : w1) + (w2 >= pW2 ? w2 - pW2 : w2)) * g_perfTicksToMs;
+                    const double other = std::max(0.0, ms - dDraw - dRes - dPres - g_swPrep - waits);
+                    static int nHitch = 0;
+                    if (nHitch++ < 5000) {
+                        std::string s = S("[hitch] frame=%llu ms=%.1f (late after %.1f) draws=%llu | draw=%.1f tex=%.1f", (unsigned long long)g_frame, ms, kHitchMs,
+                                          (unsigned long long)g_drawsFrame, dDraw, dTex);
+                        if (kDrawProf) { s += " ("; for (int k = 0; k < 10; k++) if (k != 8) s += S("%s%s=%.1f", k ? " " : "", kDpNames[k], g_dpFrame[k]); s += ")"; }
+                        s += S(" resolve=%.1f present=%.1f prep=%.1f waits=%.1f other=%.1f | uploads=%llu upKB=%llu compiles=%llu leftout=%llu | reads=%llu readKB=%llu readms=%.1f level=%s | events=%llu hookms=%.1f | vbMB=%.1f vbswitch=%llu vbdiscard=%llu vbdistinctMB=%.1f vbbiggestMB=%.1f vbmissMB changed=%.1f mx=%.1f ring=%.1f | capture=%d",
+                               dRes, dPres, g_swPrep, waits, other, (unsigned long long)(g_nUploads - pUploads), (unsigned long long)((g_upBytes - pUpBytes) / 1024),
+                               (unsigned long long)(g_nCompiles.load() - pCompiles), (unsigned long long)g_lastLeftOut, (unsigned long long)ioReads,
+                               (unsigned long long)(ioBytes / 1024), ioMs, level.empty() ? "-" : level.c_str(), (unsigned long long)peEvents, peHostMs, g_vbFrameBytes / 1048576.0, (unsigned long long)g_vbFrameSwitches, (unsigned long long)g_vbFrameDiscards, g_vbFrameDistinct / 1048576.0, g_vbFrameBiggest / 1048576.0, g_vbMissChanged / 1048576.0, g_vbMissMoved / 1048576.0, g_vbMissRing / 1048576.0, shots_capturing() ? 1 : 0);
+                        fprintf(stderr, "%s\n", s.c_str());
+                    }
+                    static int nShots = 0;
+                    if (ms >= kShotMs && nShots < 40 && !shots_capturing()) { nShots++; g_hitchShotFrame = g_frame + 1; }
+                }
             }
             memset(g_dpFrame, 0, sizeof(g_dpFrame));
+            {   // the largest per-frame vertex upload, logged every 300 frames: how close normal frames run to the rings' 3 x 64 MB
+                static uint64_t maxBytes = 0, maxSw = 0, maxFrame = 0;
+                if (g_vbFrameBytes > maxBytes) { maxBytes = g_vbFrameBytes; maxSw = g_vbFrameSwitches; maxFrame = g_frame; }
+                if (g_logging && g_frame % 300 == 299) { fprintf(stderr, "[vbring] frames to %llu: most vertex data in a frame %.1f MB (frame %llu, %llu ring switches)\n", (unsigned long long)g_frame, maxBytes / 1048576.0, (unsigned long long)maxFrame, (unsigned long long)maxSw); maxBytes = maxSw = 0; }
+                if (g_logging && g_frame % 300 == 299 && g_mxBatchDraws) { fprintf(stderr, "[mxrun] frames to %llu: %llu memexport draws in %llu batches (longest %llu), %llu read what an earlier draw of their batch wrote\n", (unsigned long long)g_frame, (unsigned long long)g_mxBatchDraws, (unsigned long long)g_mxBatches, (unsigned long long)g_mxLongestBatch, (unsigned long long)g_mxHazards); g_mxBatchDraws = g_mxBatches = g_mxLongestBatch = g_mxHazards = 0;
+                    std::string ops; for (int k = 0; k < 256; k++) if (g_mxFlushOp[k]) { ops += S(" %02X:%llu", k, (unsigned long long)g_mxFlushOp[k]); g_mxFlushOp[k] = 0; }
+                    if (!ops.empty()) fprintf(stderr, "[mxrun] flushed by packets%s\n", ops.c_str()); }
+                if (g_logging && g_frame % 300 == 299) {   // the texture pool copier on the CPU (mx_cpu_copier)
+                    if (g_mxCpuDraws || g_mxCpuChecked) fprintf(stderr, "[mxrun] copier on the CPU: %llu draws; checked against the GPU: %llu, %llu different\n", (unsigned long long)g_mxCpuDraws, (unsigned long long)g_mxCpuChecked, (unsigned long long)g_mxCpuMismatch);
+                    g_mxCpuDraws = g_mxCpuChecked = g_mxCpuMismatch = 0;
+                }
+                g_vbFrameBytes = g_vbFrameSwitches = g_vbFrameDiscards = g_vbFrameDistinct = g_vbFrameBiggest = 0; g_vbMissChanged = g_vbMissMoved = g_vbMissRing = 0;
+            }
             pD = g_tDraw; pT = g_tTex; pR = g_tResolve; pP = g_tPresent; pW0 = w0; pW1 = w1; pW2 = w2; pCompiles = g_nCompiles.load(); pUploads = g_nUploads; pUpBytes = g_upBytes;
         }
         prevSwap = now;
@@ -5847,6 +6396,27 @@ static void const_watch(const char* kind, uint32_t idx, uint32_t n, const uint32
 }
 // ---- packets ----
 void gpu_packet(uint8_t* base, uint32_t op, const uint32_t* b, uint32_t cnt) {
+    // A batched memexport (mx_finish) is applied before any packet that may let the CPU see the GPU's work (fences, memory writes, interrupts,
+    // swaps; gpu.cpp handles them after this) or reads memory: everything but register and constant writes, shader loads and draws (issue_draw).
+    if (!g_mxPending.empty()) switch (op) {
+      case 0x10: case 0x21: case 0x22: case 0x36: case 0x2D: case 0x2F: case 0x55: case 0x56: case 0x27: case 0x2B: break;
+      case 0x46: break;                                                     // EVENT_WRITE: a plain event, nothing emulated (the texture pool sends one after each move)
+      case 0x3B: break;                                                     // INVALIDATE_STATE: state only
+      case 0x3F: break;                                                     // INDIRECT_BUFFER: its packets come through here one by one
+      case 0x3C: {                                                          // WAIT_REG_MEM: the texture pool waits after every move.
+        // It shows the CPU nothing; it only matters if the word isn't there yet (memexport might be what writes it): then flush first.
+        if (!(b[0] & 0x10) || cnt < 4) break;                               // a register wait: not emulated (gpu.cpp)
+        const uint32_t ad = b[1], raw = *(const uint32_t*)phys(ad & ~3u), mode = ad & 3;
+        const uint32_t v = (mode == 1 ? (((raw & 0x00FF00FFu) << 8) | ((raw >> 8) & 0x00FF00FFu)) : mode == 2 ? _byteswap_ulong(raw) : mode == 3 ? ((raw << 16) | (raw >> 16)) : raw) & b[3];
+        const uint32_t ref = b[2];
+        bool met;
+        switch (b[0] & 7) { case 0: met = false; break; case 1: met = v < ref; break; case 2: met = v <= ref; break; case 3: met = v == ref; break;
+                            case 4: met = v != ref; break; case 5: met = v >= ref; break; case 6: met = v > ref; break; default: met = true; }
+        if (!met) { extern uint64_t g_mxFlushOp[256]; g_mxFlushOp[0x3C]++; mx_flush_pending(); }
+        break;
+      }
+      default: { extern uint64_t g_mxFlushOp[256]; g_mxFlushOp[op & 255]++; mx_flush_pending(); }
+    }
     static bool inited = false;
     if (!inited) {
         inited = true; g_base = base;

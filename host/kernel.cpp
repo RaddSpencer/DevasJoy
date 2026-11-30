@@ -151,6 +151,9 @@ static void NtAllocateVirtualMemory_(PPCContext& ctx, uint8_t*) {
     LOG("[mem] NtAllocateVirtualMemory %08X+%X type=%08X%s lr=%08X\n", addr, size, type, given ? " (at given address)" : "", (uint32_t)ctx.lr);
     ctx.r3.u64 = STATUS_SUCCESS;
 }
+// Bumped before guest memory is decommitted: uescript.cpp's readable() keeps its answers per page until this changes (VirtualQuery cost
+// up to hundreds of microseconds a call in the large heap blocks, and Story Mode asked thousands of times a frame).
+std::atomic<uint64_t> g_guestFreeGen{0};
 // NtFreeVirtualMemory(base*, size*, type, debug): MEM_DECOMMIT 0x4000, MEM_RELEASE 0x8000
 static void NtFreeVirtualMemory_(PPCContext& ctx, uint8_t*) {
     uint32_t baseP = ctx.r3.u32, sizeP = ctx.r4.u32, type = ctx.r5.u32;
@@ -163,10 +166,12 @@ static void NtFreeVirtualMemory_(PPCContext& ctx, uint8_t*) {
         if (it == ar.blocks.end()) { ctx.r3.u64 = STATUS_SUCCESS; return; }
         uint32_t sz = it->second;
         ar.blocks.erase(it);
+        g_guestFreeGen++;
         VirtualFree(g_base + addr, sz, MEM_DECOMMIT);
         free_list_insert(ar.freeList, addr, sz);
         if (sizeP) wr32(sizeP, sz);
     } else if (size) {
+        g_guestFreeGen++;
         VirtualFree(g_base + (addr & ~0xFFFu), size, MEM_DECOMMIT);
     }
     ctx.r3.u64 = STATUS_SUCCESS;
@@ -386,7 +391,7 @@ static void mon_register(PPCContext* ctx, uint32_t kthread) {
     int i = g_monN.fetch_add(1);
     if (i >= 256) return;
     MonSlot& s = g_mon[i];
-    s.tid = GetCurrentThreadId(); s.h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, s.tid); s.kthread = kthread; s.ctx = ctx;
+    s.tid = GetCurrentThreadId(); s.h = OpenThread(THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, s.tid); s.kthread = kthread; s.ctx = ctx;
     t_mon = &s;
 }
 struct MonWait {
@@ -444,6 +449,34 @@ static void monitor_thread() {
 // ASURA_MONSAMPLE=1 (with --log): every 2 ms, the stack of each running guest thread (lr and three callers) and what waiting threads wait in.
 // When a frame takes over 120 ms (ASURA_MONSAMPLEMS to change), logs the most frequent ones for that frame: where a long frame went.
 uint64_t gpu_frame_number();
+// Host code offsets to function names, from asura.map beside the exe (the linker's map, /MAP): the sampler names the recompiled guest function
+// (sub_XXXXXXXX) a running thread is in. Without the map the offset is shown.
+static std::string host_function_name(uint64_t rva) {
+    static const std::vector<std::pair<uint64_t, std::string>> syms = [] {
+        std::vector<std::pair<uint64_t, std::string>> v;
+        char p[MAX_PATH]; GetModuleFileNameA(nullptr, p, MAX_PATH);
+        std::string m = p; m = m.substr(0, m.find_last_of('\\')) + "\\asura.map";
+        if (FILE* f = fopen(m.c_str(), "r")) {
+            char line[1024];
+            while (fgets(line, sizeof line, f)) {
+                char sec[32], name[512]; unsigned long long addr = 0;
+                if (sscanf(line, " %31s %511s %llx", sec, name, &addr) != 3 || strncmp(sec, "0001:", 5) || addr < 0x140000000ull) continue;
+                std::string n = name;
+                if (n.rfind("__imp__", 0) == 0) n = n.substr(7);
+                else if (n[0] == '?') { const size_t e = n.find("@@"); n = n.substr(1, e == std::string::npos ? std::string::npos : e - 1); }
+                v.push_back({ addr - 0x140000000ull, n });
+            }
+            fclose(f);
+            std::sort(v.begin(), v.end());
+        }
+        fprintf(stderr, "[sample] %zu host symbols from %s\n", v.size(), m.c_str());
+        return v;
+    }();
+    auto it = std::upper_bound(syms.begin(), syms.end(), std::make_pair(rva, std::string("\x7f")));
+    if (it == syms.begin()) { char t[32]; snprintf(t, sizeof t, "+%llX", (unsigned long long)rva); return t; }
+    --it;
+    return it->second;
+}
 static void sampler_thread() {
     static const double kMs = getenv("ASURA_MONSAMPLEMS") ? atof(getenv("ASURA_MONSAMPLEMS")) : 120.0;
     timeBeginPeriod(1);
@@ -476,7 +509,15 @@ static void sampler_thread() {
             } else {
                 PPCContext* x = s.ctx.load();
                 if (!x) continue;
-                int n = snprintf(b, sizeof b, "t%u run lr=%08X <", tid, (uint32_t)x->lr);
+                // The function the thread is running on the host, named from asura.map (host_function_name): lr alone can't say which
+                // function a long leaf call reached.
+                uint64_t rva = 0;
+                if (s.h && SuspendThread(s.h) != (DWORD)-1) {
+                    CONTEXT c{}; c.ContextFlags = CONTEXT_CONTROL;
+                    if (GetThreadContext(s.h, &c)) { static const uint64_t base = (uint64_t)GetModuleHandleW(nullptr); rva = c.Rip >= base ? c.Rip - base : 0; }
+                    ResumeThread(s.h);
+                }
+                int n = snprintf(b, sizeof b, "t%u run in %s lr=%08X <", tid, rva ? host_function_name(rva).c_str() : "?", (uint32_t)x->lr);
                 for (uint32_t sp = x->r1.u32, k = 0; k < 6 && sp >= 0x40000000u && sp < 0x7F000000u; k++) {
                     if (IsBadReadPtr(g_base + sp, 4)) break;
                     uint32_t next = rd32(sp);

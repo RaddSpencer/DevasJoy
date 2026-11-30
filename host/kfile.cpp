@@ -304,13 +304,30 @@ static void NtOpenFile_(PPCContext& ctx, uint8_t*) {
     open_file(ctx, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32, 1, ctx.r8.u32);
 }
 
+// The game's file reads, for the renderer's [hitch] lines (xenos.cpp): count, bytes and time since the last io_frame_stats call, and the last level
+// package read (BC-S..., the scene being streamed).
+static std::atomic<uint64_t> g_ioReads{0}, g_ioBytes{0}, g_ioTicks{0};
+static std::mutex g_ioLevelLock;
+static std::string g_ioLevel;
+void io_frame_stats(uint64_t& reads, uint64_t& bytes, double& ms, std::string& level) {
+    static LARGE_INTEGER freq{}; if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    reads = g_ioReads.exchange(0); bytes = g_ioBytes.exchange(0); ms = (double)g_ioTicks.exchange(0) * 1000.0 / (double)freq.QuadPart;
+    std::lock_guard<std::mutex> g(g_ioLevelLock); level = g_ioLevel;
+}
 static uint32_t read_at(GuestFile& f, uint8_t* dst, uint32_t len, uint32_t offP, uint32_t& got) {
     std::lock_guard<std::mutex> g(f.m);
     uint64_t off = f.pos;
     if (offP) { uint64_t o = rd64(offP); if (o != 0xFFFFFFFFFFFFFFFEull && o != 0xFFFFFFFFFFFFFFFFull) off = o; }
     OVERLAPPED ov{}; ov.Offset = (DWORD)off; ov.OffsetHigh = (DWORD)(off >> 32);
     DWORD n = 0;
+    LARGE_INTEGER t0, t1; QueryPerformanceCounter(&t0);
     BOOL ok = ReadFile(f.h, dst, len, &n, &ov);
+    QueryPerformanceCounter(&t1);
+    g_ioReads++; g_ioBytes += n; g_ioTicks += (uint64_t)(t1.QuadPart - t0.QuadPart);
+    if (const size_t k = f.path.rfind("\\BC-S"); k != std::string::npos) {
+        std::lock_guard<std::mutex> lg(g_ioLevelLock);
+        if (g_ioLevel.compare(0, std::string::npos, f.path, k + 1, std::string::npos) != 0) g_ioLevel = f.path.substr(k + 1);
+    }
     if (!ok && GetLastError() != ERROR_HANDLE_EOF) { got = 0; return STATUS_UNSUCCESSFUL; }
     for (const auto& p : f.patches) if (p.first >= off && p.first < off + n) dst[p.first - off] = p.second;
     f.pos = off + n; got = n;

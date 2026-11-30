@@ -709,3 +709,113 @@ Play is disabled until `private\image.bin` and `private\default_patched.xex` exi
 
 Checked: it opens on the user's ini without writing it. Choosing French, PlayStation labels and Automatic QTEs off changed exactly those keys. Play with "Record a log" started `asura.exe --log` with the shipped compiler and the language logged.
 The overlay has no Language row yet: the language is chosen in the launcher or in asura.ini.
+
+### Late frames logged automatically; captures no longer stall (2026-11-30)
+**What the user's beta 2 run showed.** Episode 1 at 60 fps with `asura_debug.cmd` and F9 presses, log `logs\asura_2026-11-30_10-44-55.log`.
+- The sustained drops were the F9 captures themselves. Each burst saved every third frame for 180 frames, and each save read the copy back at once (waiting for the GPU) and wrote an 8 MB BMP in the frame.
+  - Before each press: 0-8 slow frames in 5 s. After: about 60, with 8-16 ms per frame of "prep".
+- The real hitches:
+  - Texture batches: 30-66 ms frames converting 10-25 MB of new textures (frames 13318, 25504, 15994, 22205, 10853).
+  - The 1-second stall at the cut to Mithra (frame 17189: draw 1027 ms, 77 uploads, 42 MB). It's intermittent and was not hit in the test run below.
+  - A 664 ms frame the renderer barely touched (5866).
+  - Present waits of 15-41 ms around frames 3000-3300.
+- That run used `C:\dev\asura` as its data root: the data root is found up to three folders above the exe, so a package under `release\` uses the development folder's game files, settings and logs.
+
+**[hitch] lines.** With `--log`, every frame later than 1.5 frames of the target rate (25 ms at 60 fps, 50 ms at 30; `ASURA_HITCHMS=<ms>` to change) gets a `[hitch]` line. It holds:
+- The draw phases. The draw profiler (`kDrawProf`) is now on with `--log`.
+- Texture conversion time, uploads, compiles, left-out draws, resolves, present, prep and waits.
+- `other`: what none of those account for, meaning the game's own threads.
+- The game's file reads that frame (count, KB, ms) and the last level package read. These come from counters in `kfile.cpp` `read_at`, through `io_frame_stats`.
+- `capture=1` when a capture is running.
+
+Hitches of 150 ms or more (`ASURA_HITCHSHOTMS`) also save the next frame as `_debug_capture\hitches\hitch_<frame>.bmp`, 40 at most.
+
+**Captures without stalls.**
+- F9 bursts, `ASURA_SHOTDIR` shots and hitch pictures copy the back buffer into a pooled staging texture (`queue_shot`). `pump_shots` maps it 1-3 frames later (`DO_NOT_WAIT` until 3 frames old). A writer thread converts it and writes the BMP.
+- The F9 ring's dump still has to map at once, because the ring reuses its slots, but its files are written on the writer thread now.
+- `ASURA_SHOTBURSTAT=<frame>` starts the no-ring F9 burst at that frame, for testing.
+
+**Checked.** Episode 1 replay at 30 fps, `logs\hitchlog1.log`, burst at frame 5000:
+- During the burst, prep averaged 0.38 ms and no frame went over 40 ms. All 60 pictures were saved.
+- Six `[hitch]` lines. The startup hitch (frame 927, 1017 ms) is 798 ms "other" plus 138 ms in draw calls. A new one at frame 5315 (677 ms, start of the space shooting section, level `BC-S000_STE_A020.xxx`) is 668 ms "other": the game's threads, not the renderer.
+- Its picture `hitch_005315.bmp` shows that scene.
+
+### Hitch fixes from the [hitch] lines (2026-11-30)
+With the logging above, an episode 1 replay (30 fps, Story Mode on as in the user's asura.ini) showed what the large hitches were.
+
+**Freezes of 0.7-1.3 s in Story Mode's script hook (fixed).** These were at episode 1's start and at the start of its space battle (level `BC-S000_STE_A020`). `[hitch]` put them under `other`, the game's own threads. The guest-thread sampler showed the main thread inside `ProcessEvent` (vtable slot +252) the whole time.
+- `ASURA_MONSAMPLE=1` now also names the host function each running thread is in. It briefly suspends the thread and looks the address up in `asura.map` (`host_function_name`). Static functions aren't in the map, so they show as the nearest public name before them, often `strlen`.
+- `ue_event_stats` counts script events and the hook's own host time for `[hitch]` (`events=`, `hookms=`). `ASURA_PEPROF=1` splits that time by section of the hook.
+- Two causes:
+  1. **The name table scan.** `ue_name` found the game's name table (GNames) by scanning all of guest memory, about 1 s. That ran at startup, and again whenever the table moved: the game reallocates it as names are added, and the space battle is one such point. The table's TArray header was meant to be found once so a move costs nothing, but the search required the header's count to be at least the count found by walking the array. That walk runs on through empty slots, so the search never matched. Fixed: the condition is reversed, and the header's address (832A9C58 in this executable) is tried first and checked against the "None" entry (`try_names_header`, `ASURA_UENAMESARR`). With the header known, a mismatch just returns no name; there is no rescan.
+  2. **`readable()` and VirtualQuery.** Invincibility's `player_health` runs on every event for the player, with about five `readable()` checks each. Each was a `VirtualQuery`, and in the game's large heap blocks one call took hundreds of microseconds, because Windows works out the size of the whole run of pages. That was 355-424 ms of a frame at a level load (`[peprof] health=`). Fixed: `readable()` keeps its answer per page, per thread, until guest memory is next freed. `kernel.cpp`'s `NtFreeVirtualMemory` bumps `g_guestFreeGen`; nothing else decommits guest memory.
+- Result: the space battle's freeze is gone; no frame went over 39 ms from frame 1200 to 8100. The startup hitch went from 1000 ms to 317-434 ms, with the hook's own time down from 457 to 33 ms. What remains there is the game loading its first level, plus the first draws.
+
+**The hold at the cut to Mithra, and most of the startup hitch: memexport (diagnosed here; reduced in the next section).**
+- Runs that hit the hold (`logs\hitchfix5.log` frame 8291, 745 ms; `hitchfix7` frame 8292, 684 ms) drew 13,253 times in that frame, against about 1,800 normally, with 47 MB of new textures. In `hitchfix7` that frame copied 9.3 GB of vertex data through 146 ring switches.
+- The startup hitch (frame ~1000, ~420 ms) does the same on a smaller scale: 3.35 GB in 55 switches, for only 20.7 MB of distinct streams (largest 4 MB).
+- Counting the misses by reason (`[hitch] vbmissMB changed= mx= ring=`) put nearly all of them on memexport. The startup frame has 1,088 memexport draws, each writing the next 4 KB page of a buffer that the following draws read as a vertex stream.
+- Streams are uploaded whole, so each page written forces the whole stream (up to 4 MB) to be copied again. Each memexport draw also reads its output back to guest memory at once (`mx_finish` maps `g_mxStage`), which waits for the GPU. That is 1,088 waits and about 1,000 full-stream copies in one frame.
+- The fix would be to keep memexport output on the GPU and let later draws read it there (or upload only the pages written). That is a larger renderer change, left for later.
+
+What changed on the way, all kept: they're correct, they cost nothing in normal frames, and they're checked by the regression replay below.
+- **Vertex copies are reused across ring switches.** Each ring gets a serial when it is started over (`g_vbRingSerial`). A cached stream stays valid while its ring holds it, and a draw whose streams all sit in one ring binds that ring (`drawVbSrv`) and moves that ring's "finished" query after itself.
+- **Rings are added instead of discarding a busy one.** Up to 8 (`[gfx] vertex ring N added`); `ASURA_VBRINGS=<n>` sets the starting count. Checked with 1: ring 2 was added at the title screen's heavy frame, and there were no discards after it.
+- **Memexport writes invalidate only the streams they overlap.** Each write is kept per frame as {epoch, range}, merged with the previous one when they touch (`mx_wrote_since`), instead of every write invalidating everything.
+- **New logging.** `[hitch]` carries `vbMB= vbswitch= vbdiscard= vbdistinctMB= vbbiggestMB=` and the miss split. `[vbring]` lines every 300 frames give the most vertex data in a frame (3-7 MB normally).
+
+Regression (`logs\hitchfix9.log`, pictures every 450 frames): episode 1 to frame 8890 rendered correctly, including the space battle's particles. No frame went over 36 ms after startup, apart from single frames of 79 ms (3899) and 49 ms (7799). The Mithra hold didn't come up in that run.
+
+**Texture batches.** Large textures (256 KB and up) convert their base level and big mips in row bands on a small worker pool (`par_rows`; `ASURA_TEXTHREADS=<n>`, 0 = inline). Heavy upload frames went from about 550 to 840 MB/s. The rest of that time is the per-texture upload call and texture creation on the render thread; moving uploads off it would be the next step.
+
+### Memexport: range uploads and batched readbacks (2026-11-30)
+The texture pool's copier (vs 32F7068C769B5B04, NOTES "Memexport: UE3 moves texture memory with the GPU") was behind the hold at the cut to Mithra and most of the startup hitch. Its translated HLSL (`ASURA_SHADERDUMP`) is a plain copy. Each point reads 64 bytes at its own index from one stream (`vfo[23] + vid * 64`, no other arithmetic) and exports them unchanged to `eA = index * c255 + c6`.
+
+Two changes:
+- **Range uploads.** A memexport draw uploads only the index range of its streams, not the whole stream. That is safe for this copier: it reads exactly its point's index. The instancing reason for whole-stream uploads (vertex = index mod instance size) doesn't apply. `ASURA_MXWHOLEVB=1` restores whole streams.
+- **Batched readbacks.** Memexport draws append to one record buffer, and each record carries its draw's number in the batch: header dword 1, written by `mx_bind`, stored by `mx_put`. `mx_flush_pending` reads the records back once, applies them in order, and keeps each draw's write range and epoch for the vertex cache.
+
+The batch is flushed:
+- Before a resolve.
+- Before reading a vertex stream, index buffer or texture that a pending draw may write (`mx_flush_if_overlaps`). The texture check comes before `get_texture`'s once-a-frame shortcut.
+- Before any packet that may let the CPU see the GPU's work or reads memory. Exempt are register and constant writes, shader loads, draws, plain `EVENT_WRITE` (0x46), `INVALIDATE_STATE` (0x3B) and `INDIRECT_BUFFER` (0x3F). `WAIT_REG_MEM` (0x3C) flushes only if its condition isn't already met; the pool waits after every move.
+- At 4,096 draws, or when the record estimate passes half of `kMxCap`.
+
+Bounds and checks:
+- What a pending draw may write comes from its constants (`mx_dst_bound`). The copier's index arithmetic, `r = (vertex + offset - c7.x) * c255.w` (then `+ c255.z`) and `element = r * c255.y + c6.y - 2^23`, is evaluated at the draw's first and last vertex, plus 0-4 elements, clamped to the count in `c6.w`. That needs `c255.x = 0`, so the base is `c6.x`.
+- Any other memexport shader or constant pattern is applied straight after its draw, as before.
+- Every flush checks that each draw wrote inside its bound (`[mx] bound missed`) and that no draw of the batch read what an earlier one wrote (`[mx] hazard`).
+- `ASURA_MXSYNC=1` applies every draw at once, as before. `[mxrun]` every 300 frames gives draws, batches, hazards, and which packets or reads flushed (F0 resolve, F2 indices, F3 vertices, F4 textures).
+
+Results (episode 1 replay, `logs\mxbatch9.log`):
+- 13,314 memexport draws in 284 batches, with no hazards, bound misses or `WAIT_REG_MEM` timeouts.
+- The cut to Mithra: 367 ms, from 684-745 ms. That frame had 25,922 draws; vertex data fell from 9.3 GB to 101 MB.
+- The startup frame: 301 ms, from about 430 ms (about 1 s before today's fixes).
+- Pictures every 450 frames were correct, including the pool-moved textures: no white ships.
+
+What's left in that frame is mostly applying the records: each 4-byte word written is a 16-byte record, about 200 MB for 13,000 moves. Doing the copier's moves on the CPU, straight from the source data, would remove the GPU round trip entirely. It should run in a checking mode first (CPU result against the GPU records) before replacing anything.
+
+### The texture pool's copier on the CPU (2026-11-30)
+The copier (vs 32F7068C769B5B04) now runs on the CPU, with no draw, upload or readback (`mx_cpu_copier` in xenos.cpp). It is a port of the shader's translated HLSL, done in the same float steps:
+1. Eight 8-byte fetches per point from fetch slot 95 at `stream + (index + offset) * 64 + k * 8`, swapped by the fetch's endian. Each becomes four 16-bit values reordered y, x, w, z.
+2. `r = m0(c255.w, index + offset - c7.x)`, where `m0` is a multiply in which zero times anything is zero.
+3. Two exports of four elements, at `eA = m0(r, c255.xyxx) + c6` and again at `r + c255.z`.
+
+`mx_cpu_put` is `mx_flush` in C++: the formats, signed and integer packing, 16-bit floats rounded to nearest even, and the endian swaps. A draw of any other shape, such as a different stride or a point past the stream, still goes to the GPU.
+
+Ordering: before reading its source, the copier applies any pending GPU memexport write that overlaps it, and it does the same for its destination before writing (`mx_flush_if_overlaps`). After writing, `mx_note_written` bumps the epoch and records the range, as a flush does for each draw.
+
+`ASURA_MXCPU`:
+- `on` (default): the copy happens on the CPU.
+- `check`: the GPU still copies, and every flush compares its records with the CPU's for each draw: the final value and mask per word (`[mx] cpu check` lines, totals in `[mxrun]`).
+- `off`: the copier stays on the GPU (batched as above).
+
+Checked:
+- `check` over an episode 1 replay (`logs\mxcpu_check.log`): all 2,478 copier draws matched the GPU's writes exactly.
+- `on` (`logs\mxcpu_on1.log`, `mxcpu_on2.log`): pictures every 300-450 frames correct, including the moved textures. No hazards, bound misses or `WAIT_REG_MEM` timeouts.
+- `mxcpu_on2` caught the heavy frame at the cut to Mithra: 265.8 ms (11,733 copier draws on the CPU that run), against 367 ms batched and 684-745 ms originally. Its time outside the draws fell from 210 to 18 ms.
+- The startup frame is now 265 ms.
+
+What's left in the Mithra frame:
+- 186 ms in the draw calls. The frame draws about 10,000 newly streamed objects for the first time.
+- 54 ms converting its 52 MB of new textures.

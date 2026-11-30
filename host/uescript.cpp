@@ -20,11 +20,24 @@ static std::string S(const char* fmt, ...) {
 // The name table (GNames): an array of pointers to name entries {Index (idx << 1 | wide), HashNext, characters}. Found once by
 // scanning for the entry of "None" (index 0) and then for an array whose first two pointers lead to entries 0 and 1.
 static uint32_t g_names = 0, g_namesCount = 0, g_nameHdr = 8;
-static bool readable(uint32_t a, uint32_t n) {                            // committed and readable, checked without touching it
+// Committed and readable, checked without touching it. VirtualQuery works out the size of the whole run of pages around the address, which
+// in the game's large heap blocks took hundreds of microseconds a call: Story Mode's checks on every script event made the freezes at
+// episode 1's start and its space battle (about a second each; [hitch] hookms, ASURA_PEPROF). The answer is kept per page, per thread,
+// until guest memory is next freed (kernel.cpp g_guestFreeGen): only a free makes a readable page unreadable.
+extern std::atomic<uint64_t> g_guestFreeGen;
+static bool readable(uint32_t a, uint32_t n) {
     if (a < 0x10000 || (uint64_t)a + n > 0x100000000ull) return false;
+    struct Entry { uint32_t page = 0; uint64_t gen = ~0ull; bool ok = false; };
+    thread_local Entry cache[512];
+    const uint64_t gen = g_guestFreeGen.load(std::memory_order_acquire);
     for (uint64_t p = a & ~0xFFFull; p < (uint64_t)a + n; p += 0x1000) {
-        MEMORY_BASIC_INFORMATION mi;
-        if (!VirtualQuery(g_base + p, &mi, sizeof mi) || mi.State != MEM_COMMIT || (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) return false;
+        Entry& e = cache[(p >> 12) & 511];
+        if (e.page != (uint32_t)p || e.gen != gen) {
+            MEMORY_BASIC_INFORMATION mi;
+            e.ok = VirtualQuery(g_base + p, &mi, sizeof mi) && mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
+            e.page = (uint32_t)p; e.gen = gen;
+        }
+        if (!e.ok) return false;
     }
     return true;
 }
@@ -76,9 +89,30 @@ template <class F> static void each_region(F f) {
         off += size;
     }
 }
+// The table's TArray {data, count, max} is a global in the game image: 832A9C58 in this executable (found by the scan below, 2026-11-30).
+// Tried first, checked against the "None" entry, so no scan is needed: the scan reads all of guest memory and took about a second, on the
+// game's own thread, at startup and again whenever the table moved (the start of episode 1's space battle). ASURA_UENAMESARR=<hex> to try
+// another address, 0 to always scan.
+static uint32_t g_namesArr = 0;
+static bool try_names_header(uint32_t h) {
+    if (!h || !readable(h, 12)) return false;
+    const uint32_t data = rd32(h), num = rd32(h + 4), max = rd32(h + 8);
+    if (num < 1000 || max < num || max >= 4000000 || !readable(data, 8)) return false;
+    const uint32_t e0 = rd32(data);
+    if (!entry_is(e0, 0) || !entry_is(rd32(data + 4), 1)) return false;
+    for (uint32_t hdr = 8; hdr <= 16; hdr += 4)
+        if (readable(e0 + hdr, 5) && !memcmp(g_base + e0 + hdr, "None", 5)) {
+            g_namesArr = h; g_names = data; g_namesCount = num; g_nameHdr = hdr;
+            fprintf(stderr, "[scriptlog] name table header at %08X: %u names at %08X\n", h, num, data);
+            return true;
+        }
+    return false;
+}
 static bool find_names() {
     static long long lastTry = -1000;                                       // the table may not exist yet early on: retry every 300 frames
     if (g_names) return true;
+    static const uint32_t kKnownArr = getenv("ASURA_UENAMESARR") ? strtoul(getenv("ASURA_UENAMESARR"), nullptr, 16) : 0x832A9C58u;
+    if (try_names_header(kKnownArr)) return true;                           // cheap: a few reads, so tried on every call until the table exists
     const long long now = (long long)gpu_frame_number();
     if (now - lastTry < 300) return false;
     lastTry = now;
@@ -102,8 +136,7 @@ static bool find_names() {
     return g_names != 0;
 }
 // The table's own TArray {data, count, max} (a global in the image): the array is reallocated as names are added, so lookups go
-// through it rather than through the data address found by the scan.
-static uint32_t g_namesArr = 0;
+// through it rather than through the data address found by the scan (g_namesArr, declared with try_names_header).
 static void find_names_header() {
     g_namesArr = 0;
     each_region([](uint64_t off, uint64_t size) {
@@ -112,7 +145,9 @@ static void find_names_header() {
             if (!copy_chunk(off + c, n)) continue;
             const uint8_t* p = g_chunk.data();
             for (size_t o = 0; o + 12 <= n; o += 4)
-                if (be32(p + o) == g_names && be32(p + o + 4) >= g_namesCount && be32(p + o + 8) >= be32(p + o + 4) && be32(p + o + 8) < 4000000) { g_namesArr = (uint32_t)(off + c + o); break; }
+                // {data, count, max}. The count found by walking the array (g_namesCount) runs on through the empty slots after the last name,
+                // so the real count is at most that (requiring at least that never matched, and every table move cost a full rescan).
+                if (be32(p + o) == g_names && be32(p + o + 4) >= 1000 && be32(p + o + 4) <= g_namesCount && be32(p + o + 8) >= be32(p + o + 4) && be32(p + o + 8) < 4000000) { g_namesArr = (uint32_t)(off + c + o); break; }
         }
         return g_namesArr == 0;
     });
@@ -124,13 +159,15 @@ std::string ue_name(uint32_t idx, uint32_t number = 0) {
     uint32_t e = 0;
     for (int attempt = 0; attempt < 2; attempt++) {
         if (!find_names()) return none;
-        if (!hdrTried) { hdrTried = true; find_names_header(); }
+        if (!hdrTried && !g_namesArr) { hdrTried = true; find_names_header(); }
         const uint32_t data = g_namesArr ? rd32(g_namesArr) : g_names, count = g_namesArr ? rd32(g_namesArr + 4) : g_namesCount;
         e = idx < count && readable(data + idx * 4, 4) ? rd32(data + idx * 4) : 0;
         // Every entry stores its own index: one that doesn't match (or an index past the end) means the table was reallocated since
-        // it was found (the game grows it at level loads; the old copy is freed and reused). Find it again, at most every 300 frames.
+        // it was found (the game grows it at level loads; the old copy is freed and reused). Read through the header that can't happen,
+        // so then the name just isn't there (yet): no rescan. Without the header, find the table again, at most every 300 frames.
         if (e && readable(e, g_nameHdr + 2) && entry_is(e, idx)) break;
         e = 0;
+        if (g_namesArr) return none;
         static long long lastRescan = -1000;
         const long long now = (long long)gpu_frame_number();
         if (attempt || now - lastRescan < 300) return none;
@@ -754,11 +791,41 @@ static void ue_call_event(PPCContext& ctx, uint8_t* base, uint32_t obj, uint32_t
     __imp__sub_82260F60(c, base);
 }
 
+// The hook's own cost, for the renderer's [hitch] lines (xenos.cpp): events sent and the host time spent in this hook around them, the game's
+// handling of each event (and the events it sends in turn, timed at their own level) left out.
+static std::atomic<uint64_t> g_peEvents{0}, g_peHostTicks{0};
+// ASURA_PEPROF=1: also by section of the hook (g_peSec, printed with ue_event_stats when a frame's hook time passes 100 ms).
+static const bool kPeProf = getenv("ASURA_PEPROF") != nullptr;
+static std::atomic<int64_t> g_peSec[8];
+static const char* const kPeSecNames[8] = { "qte", "mash", "kinds", "health", "debug", "after", "-", "-" };
+void ue_event_stats(uint64_t& events, double& hostMs) {
+    static const double kMsPerTick = [] { LARGE_INTEGER q; QueryPerformanceFrequency(&q); return 1000.0 / (double)q.QuadPart; }();
+    events = g_peEvents.exchange(0); hostMs = (double)g_peHostTicks.exchange(0) * kMsPerTick;
+    if (kPeProf && hostMs > 100.0) {
+        std::string s = S("[peprof] %llu events, %.1f ms in the hook:", (unsigned long long)events, hostMs);
+        for (int k = 0; k < 6; k++) s += S(" %s=%.1f", kPeSecNames[k], (double)g_peSec[k].load() * kMsPerTick);
+        fprintf(stderr, "%s\n", s.c_str());
+    }
+    if (kPeProf) for (auto& v : g_peSec) v = 0;
+}
+struct PeTimer {
+    LARGE_INTEGER t0, last; int64_t inner = 0, marked = 0;
+    PeTimer() { QueryPerformanceCounter(&t0); last = t0; }
+    ~PeTimer() {
+        LARGE_INTEGER t1; QueryPerformanceCounter(&t1); const int64_t own = (t1.QuadPart - t0.QuadPart) - inner;
+        g_peHostTicks += (uint64_t)std::max<int64_t>(own, 0); g_peEvents++;
+        if (kPeProf) g_peSec[5] += own - marked;
+    }
+    void mark(int k) { if (!kPeProf) return; LARGE_INTEGER n; QueryPerformanceCounter(&n); g_peSec[k] += n.QuadPart - last.QuadPart; marked += n.QuadPart - last.QuadPart; last = n; }
+    void call(PPCContext& ctx, uint8_t* base) { mark(4); LARGE_INTEGER a, b; QueryPerformanceCounter(&a); __imp__sub_82260F60(ctx, base); QueryPerformanceCounter(&b); inner += b.QuadPart - a.QuadPart; }
+};
 // UObject::ProcessEvent(UFunction*, void* parms, void* result): every script event sent from native code.
 PPC_FUNC(sub_82260F60) {
+    PeTimer peTimer;
     const uint32_t tSelf = ctx.r3.u32, tLr = (uint32_t)ctx.lr, tParms = ctx.r5.u32;
     qte_trace(tSelf, tLr, tParms, "before");
     if (qte_skip(ctx.r3.u32, (uint32_t)ctx.lr)) return;
+    peTimer.mark(0);
     if (tLr == 0x82982600u && story_qteskip()) {                            // BCSeqAct_AnimFadeByButtonRep.CheckActivate: see story_mash_active
         story_mash_note();
         static const bool kProps = getenv("ASURA_QTEPROPS") != nullptr;     // debug: the tug of war's properties when it starts
@@ -816,6 +883,7 @@ PPC_FUNC(sub_82260F60) {
             }
         }
     }
+    peTimer.mark(1);
     struct HealthAfter { uint32_t self; ~HealthAfter() { player_health(self, "after"); } } healthAfter{tSelf};   // also on every return path
     struct MashFull { uint32_t a; float top; ~MashFull() { if (a) { uint32_t u; memcpy(&u, &top, 4); wr32(a, u); } } } mashFullAfter{mashFull, mashTop};   // the top, after the script
     // The Scaleform movie Story Mode looks after, by class (cached per class object, so this costs a lookup per event, not a name)
@@ -841,7 +909,9 @@ PPC_FUNC(sub_82260F60) {
             }
         }
     }
+    peTimer.mark(2);
     player_health(tSelf, "before");
+    peTimer.mark(3);
     static const bool kClassDump = getenv("ASURA_CLASSDUMP") != nullptr;
     if (kClassDump) class_dump(tSelf, ue_class_name(tSelf));
     {   // ASURA_PROPDUMP=<class name>: the property values of the first object of that class (exact name) seen in an event, once
@@ -854,7 +924,7 @@ PPC_FUNC(sub_82260F60) {
         if (kWatch) prop_watch(tSelf, ue_class_name(tSelf), ue_obj_name(ctx.r4.u32));
     }
     static const bool kTrace = getenv("ASURA_QTETRACE") != nullptr;
-    if (!scriptlog_active()) { __imp__sub_82260F60(ctx, base); if (kTrace) qte_trace(tSelf, tLr, tParms, "after"); return; }
+    if (!scriptlog_active()) { peTimer.call(ctx, base); if (kTrace) qte_trace(tSelf, tLr, tParms, "after"); return; }
     const uint32_t self = ctx.r3.u32, fn = ctx.r4.u32, parms = ctx.r5.u32;
     const std::string obj = ue_obj_name(self), cls = ue_class_name(self), ev = ue_obj_name(fn);
     if (matches(obj) || matches(cls) || matches(ev)) {
@@ -863,7 +933,7 @@ PPC_FUNC(sub_82260F60) {
         fprintf(stderr, "[script] f=%llu %s (%s %08X) <- %s%s lr=%08X\n", (unsigned long long)gpu_frame_number(), obj.c_str(), cls.c_str(), self, ev.c_str(), p.c_str(), (uint32_t)ctx.lr);
     }
     script_dump(self, cls, ev, "before");
-    __imp__sub_82260F60(ctx, base);
+    peTimer.call(ctx, base);
     script_dump(self, cls, ev, "after");
     if (kTrace) qte_trace(tSelf, tLr, tParms, "after");
 }
