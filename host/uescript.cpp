@@ -1,6 +1,7 @@
 // UE3 script-event tracing (debugging aid). ASURA_SCRIPTLOG="first,last" (frames): log each script event native code sends
 // (FindFunctionChecked by name, then ProcessEvent), with the object's name and class, between those frames.
 // ASURA_SCRIPTLOGFILTER=<text>: only objects whose name, class or event contains it (case-insensitive).
+#include <unordered_map>
 #include "kernel.h"
 #include <windows.h>
 #include <string>
@@ -947,3 +948,57 @@ PPC_FUNC(sub_82260F60) {
 
 // A property's offset in an object, looked up by name through its class (hooks.cpp); -1 if the class has none.
 int ue_object_field(uint32_t obj, const char* name) { return readable(obj, 0x40) ? ue_field_offset(rd32(obj + kClassOff), name) : -1; }
+
+// ASURA_UEFIND=<class name> (debug, called once from xenos.cpp in ASURA_SURFLOG's first frame): every object of that class, found by
+// scanning guest memory for objects (vtable in the game image at +0) whose class (+0x34) has that name, with each float, int and bool
+// property and its offset. ASURA_UEFINDSET=<property>=<float> also writes that float property in each of them.
+void ue_find_dump(const char* cls) {
+    std::unordered_map<uint32_t, bool> isCls;
+    std::vector<uint32_t> found;
+    each_region([&](uint64_t off, uint64_t size) {
+        if (off >= 0xA0000000ull) return true;
+        for (uint64_t c = 0; c + 0x40 <= size; c += 0x10000) {
+            const size_t n = (size_t)std::min<uint64_t>(0x10000 + 16, size - c);
+            if (!copy_chunk(off + c, n)) continue;
+            const uint8_t* p = g_chunk.data();
+            for (size_t o = 0; o + 0x38 <= n && o < 0x10000; o += 4) {
+                const uint32_t vt = be32(p + o);
+                if (vt < 0x82000000u || vt >= 0x84000000u) continue;
+                const uint32_t k = be32(p + o + 0x34);
+                if (k < 0x10000 || (k & 3)) continue;
+                auto it = isCls.find(k);
+                if (it == isCls.end()) it = isCls.emplace(k, readable(k, 0x40) && ue_obj_name(k) == cls).first;
+                if (it->second && found.size() < 64) found.push_back((uint32_t)(off + c + o));
+            }
+        }
+        return true;
+    });
+    fprintf(stderr, "[uefind] %zu objects of class %s\n", found.size(), cls);
+    const char* set = getenv("ASURA_UEFINDSET");
+    std::string setName; float setVal = 0;
+    if (set && strchr(set, '=')) { setName = std::string(set, strchr(set, '=')); setVal = (float)atof(strchr(set, '=') + 1); }
+    for (uint32_t obj : found) {
+        const uint32_t outer = rd32(obj + 0x28);
+        std::string out = S("[uefind] %08X %s (outer %s %s):", obj, ue_obj_name(obj).c_str(), readable(outer, 0x40) ? ue_class_name(outer).c_str() : "?", readable(outer, 0x40) ? ue_obj_name(outer).c_str() : "?");
+        for (uint32_t c = rd32(obj + kClassOff), depth = 0; c && readable(c, 0x48) && depth < 6; c = rd32(c + 0x40), depth++) {
+            if (ue_obj_name(c) == "Object") break;
+            for (uint32_t f = rd32(c + 0x44), k = 0; f && readable(f, 0x60) && k < 4000; f = rd32(f + 0x3C), k++) {
+                const std::string kind = ue_class_name(f), nm = ue_obj_name(f);
+                const uint32_t off = rd32(f + 0x54);
+                if (off > 0x4000 || !readable(obj + off, 4)) continue;
+                const uint32_t v = rd32(obj + off);
+                if (kind == "FloatProperty") {
+                    float x; memcpy(&x, &v, 4); out += S(" %s@%X=%g", nm.c_str(), off, x);
+                    if (!setName.empty() && nm == setName) { uint32_t w; memcpy(&w, &setVal, 4); w = _byteswap_ulong(w); memcpy(g_base + obj + off, &w, 4); out += "(set)"; }
+                }
+                else if (kind == "IntProperty") out += S(" %s@%X=%d", nm.c_str(), off, (int32_t)v);
+                else if (kind == "BoolProperty") {
+                    out += S(" %s@%X/%X=%d", nm.c_str(), off, rd32(f + 0x64), (v & rd32(f + 0x64)) ? 1 : 0);
+                    static const char* kSetBool = getenv("ASURA_UEFINDSETBOOL");          // also set this bool (bNeedsReattach: apply the change)
+                    if (kSetBool && nm == kSetBool) { const uint32_t w = _byteswap_ulong(v | rd32(f + 0x64)); memcpy(g_base + obj + off, &w, 4); out += "(set)"; }
+                }
+            }
+        }
+        fprintf(stderr, "%s\n", out.c_str());
+    }
+}

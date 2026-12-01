@@ -97,14 +97,26 @@ struct PerfScope {
     ~PerfScope() { LARGE_INTEGER b; QueryPerformanceCounter(&b); acc += (double)(b.QuadPart - a.QuadPart) * g_perfTicksToMs; }
 };
 
+static bool surflog_on();
 void gpu_reg(uint32_t r, uint32_t v) {
     if (r >= 0x10000) return;
     {   // ASURA_CONSTWATCH: every write to the watched constant, however it arrives (type-0 register writes included), while tracing
         static const int kW = getenv("ASURA_CONSTWATCH") ? atoi(getenv("ASURA_CONSTWATCH")) : -1;
-        if (kW >= 0 && g_trace > 0 && r >= R_CONST + kW * 4u && r < R_CONST + kW * 4u + 4) {
+        if (kW >= 0 && (g_trace > 0 || surflog_on()) && r >= R_CONST + kW * 4u && r < R_CONST + kW * 4u + 4) {
             float f; memcpy(&f, &v, 4);
             fprintf(stderr, "[constreg] c%d.%c = %g (%08X)\n", kW, "xyzw"[r - R_CONST - kW * 4], f, v);
         }
+    }
+    {   // ASURA_FORCECONST=<reg index>=<float>[,...] (experiment): that constant register component always holds this value
+        static std::vector<std::pair<uint32_t, uint32_t>> kForce = [] {
+            std::vector<std::pair<uint32_t, uint32_t>> f;
+            if (const char* e = getenv("ASURA_FORCECONST")) for (const char* p = e; p && *p; ) {
+                unsigned i = 0; float x = 0; if (sscanf(p, "%u=%f", &i, &x) == 2) { uint32_t w; memcpy(&w, &x, 4); f.push_back({ R_CONST + i, w }); }
+                p = strchr(p, ','); if (p) p++;
+            }
+            return f;
+        }();
+        for (auto& fc : kForce) if (r == fc.first) v = fc.second;
     }
     g_regs[r] = v;
     if (r >= R_CONST && r < R_CONST + 0x800) g_constDirty = true;
@@ -2362,6 +2374,15 @@ static Surface* make_surface(uint32_t base, uint32_t pitch, uint32_t height, uin
     g_surfaces[base] = s;
     s->guestHash = guest_sample_hash(base, bytes);
     return s;
+}
+// ASURA_SURFLOG=<from>-<to>: frames counted from ASURA_SHOTAFTERFILE's file load. In them, every resolve and every draw sampling a resolved
+// surface is logged ([surfbind]): light enough not to change the timing a flicker needs (the F9 ring's per-frame copies hid it).
+static bool surflog_on() {
+    static long long a = -1, b = -2; static bool parsed = false;
+    if (!parsed) { parsed = true; if (const char* e = getenv("ASURA_SURFLOG")) sscanf(e, "%lld-%lld", &a, &b); }
+    extern std::atomic<int64_t> g_shotFileFrame;
+    const int64_t at = g_shotFileFrame.load();
+    return a <= b && at >= 0 && (long long)g_frame >= at + a && (long long)g_frame <= at + b;
 }
 static Surface* surface_at(uint32_t addr) {
     auto it = g_surfaces.upper_bound(addr);
@@ -4733,6 +4754,16 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
             }
         }
         if (sf && u.dim != 3) {
+            if (surflog_on()) fprintf(stderr, "[surfbind] f=%llu vs=%08X ps=%08X slot=%u tex=%08X %ux%u fmt=%u surf=%08X %ux%u\n", (unsigned long long)g_frame, g_vsHash, g_psHash, u.slot, base, w, h, fmt, sf->base, sf->w, sf->h);
+            {   // a texture that starts inside a resolved surface, not at its start: sampled from the surface's corner (ASURA_SURFOFFLOG logs each pair)
+                static const bool kOffLog = getenv("ASURA_SURFOFFLOG") != nullptr;
+                static std::map<std::pair<uint32_t, uint32_t>, uint64_t> seenOff;
+                if (kOffLog && sf->base != base) {
+                    auto& last = seenOff[{ base, sf->base }];
+                    if (last == 0 || g_frame > last + 60) fprintf(stderr, "[surfoff] f=%llu texture %08X %ux%u fmt %u inside surface %08X %ux%u (offset %X)\n", (unsigned long long)g_frame, base, w, h, fmt, sf->base, sf->w, sf->h, base - sf->base);
+                    last = g_frame;
+                }
+            }
             if (texflip_on()) { FlipVal fv; fv.base = base; fv.w = w; fv.h = h; fv.fmt = fmt; fv.src = 1; texflip_note(u.slot, fv); }
             if (ringPs && g_shotRingSize > 0) draw_ring_tex(u.slot, base, sf->guestHash ^ 0x5F);
             {   // ASURA_UITEXLOG: resolved surfaces sampled, once each per shader pair
@@ -5072,6 +5103,25 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
     {   // BCR2_DRAWPRINT=<surface info hex>, with BCR2_PROBEQLIGHT: a fingerprint of each draw to that target, to compare a frame's draws against another frame's
         static const char* kPrint = getenv("ASURA_DRAWPRINT");
         static const uint32_t kPrintSurf = kPrint ? (uint32_t)strtoul(kPrint, nullptr, 16) : 0;
+        {   // ASURA_SURFLOGVS=<vs hash, 8 digits>: in ASURA_SURFLOG's frames, that shader's draws with their vertex (c0-c31) and pixel (c256-c279) constants
+            static const bool kAllDraws = getenv("ASURA_SURFLOGDRAWS") != nullptr;   // every draw: its shader pair and c270
+            if (kAllDraws && surflog_on()) {
+                std::string m;
+                for (int k = 0; k < 16; k++) m += S(" %.5g", reg_f(R_CONST + k));
+                fprintf(stderr, "[sdraw] f=%llu d=%llu vs=%016llX ps=%016llX surf=%08X col=%08X vp=%g,%g,%g,%g win=%08X-%08X c270=%g,%g,%g,%g vc0-3:%s\n", (unsigned long long)g_frame, (unsigned long long)g_drawsFrame,
+                        (unsigned long long)vs->hash, (unsigned long long)(ps ? ps->hash : 0), g_regs[R_SURFACE_INFO], g_regs[R_COLOR_INFO],
+                        reg_f(R_VPORT_XSCALE), reg_f(R_VPORT_XSCALE + 1), reg_f(R_VPORT_XSCALE + 2), reg_f(R_VPORT_XSCALE + 3), g_regs[R_WINDOW_TL], g_regs[R_WINDOW_BR],
+                        reg_f(R_CONST + 1080), reg_f(R_CONST + 1081), reg_f(R_CONST + 1082), reg_f(R_CONST + 1083), m.c_str());
+            }
+            static const char* kSv = getenv("ASURA_SURFLOGVS");
+            if (kSv && surflog_on() && strstr(kSv, S("%08X", (unsigned)g_vsHash).c_str())) {
+                std::string v = S("[svc] f=%llu d=%llu vs=%016llX ps=%016llX tex1=%08X VS:", (unsigned long long)g_frame, (unsigned long long)g_drawsFrame, (unsigned long long)vs->hash, (unsigned long long)(ps ? ps->hash : 0), g_regs[R_FETCH + 1 * 6 + 1] & 0xFFFFF000u);
+                for (int k = 0; k < (getenv("ASURA_SURFLOGPSALL") ? 1024 : 128); k++) v += S(" %.5g", reg_f(R_CONST + k));
+                v += " PS:";
+                for (int k = 256 * 4; k < (getenv("ASURA_SURFLOGPSALL") ? 512 : 280) * 4; k++) v += S(" %.5g", reg_f(R_CONST + k));
+                fprintf(stderr, "%s\n", v.c_str());
+            }
+        }
         {   // ASURA_DRAWVERTS in a traced frame (ASURA_DUMPFRAME) on its own: that vertex shader's first stream (up to 64 words) as floats, and c0-c7
             static const char* kV = getenv("ASURA_DRAWVERTS");
             const uint32_t vf0 = g_regs[R_FETCH + 95 * 2] & ~3u, vfw = (g_regs[R_FETCH + 95 * 2 + 1] >> 2) & 0xFFFFFF;
@@ -5516,9 +5566,9 @@ static void do_resolve() {
     Rt* depthRt = (isDepth || depthClear) ? get_depth_rt(g_regs[R_DEPTH_INFO] & 0xFFF, pitch) : nullptr;
 
     static int nlog = 0;
-    if (nlog++ < 60 || g_trace > 0)
-        fprintf(stderr, "[gfx] resolve src=%u cmd=%u rect=%d,%d-%d,%d dest=%X pitch=%u h=%u fmt=%u exp=%d num=%u swap=%d clr=%d/%d win=%08X surf=%08X col=%08X dep=%08X cc=%08X dc=%08X\n",
-                srcSel, cmd, x0, y0, x1, y1, destBase, destPitch, destH, destFmt, sext((di >> 16) & 63, 6), (di >> 13) & 7, (int)destSwap, (int)colorClear, (int)depthClear, g_regs[R_WINDOW_OFFSET], surf, ci, g_regs[R_DEPTH_INFO], g_regs[R_COLOR_CLEAR], g_regs[R_DEPTH_CLEAR]);
+    if (nlog++ < 60 || g_trace > 0 || surflog_on())
+        fprintf(stderr, "[gfx] resolve f=%llu src=%u cmd=%u rect=%d,%d-%d,%d dest=%X pitch=%u h=%u fmt=%u exp=%d num=%u swap=%d clr=%d/%d win=%08X surf=%08X col=%08X dep=%08X cc=%08X dc=%08X\n",
+                (unsigned long long)g_frame, srcSel, cmd, x0, y0, x1, y1, destBase, destPitch, destH, destFmt, sext((di >> 16) & 63, 6), (di >> 13) & 7, (int)destSwap, (int)colorClear, (int)depthClear, g_regs[R_WINDOW_OFFSET], surf, ci, g_regs[R_DEPTH_INFO], g_regs[R_COLOR_CLEAR], g_regs[R_DEPTH_CLEAR]);
 
     if (cmd != 3 && destBase != 0 && destPitch != 0) {
         Rt* src = isDepth ? depthRt : colorSrc;
@@ -5586,6 +5636,37 @@ static void do_resolve() {
                 static const char* kDr = getenv("ASURA_DUMPRESOLVE");
                 static int seq = 0;
                 if (kDr && g_trace > 0 && sf->base == (uint32_t)strtoul(kDr, nullptr, 16)) dump_surfaces(sf->base, seq++);
+            }
+            {   // ASURA_SURFLOGMEAN=<hex prefix>[,...]: in ASURA_SURFLOG's frames, the mean colour of each resolve into a surface whose base (hex)
+                // starts with one of them, over the resolved rectangle ([capmean]). Reads the surface back: slow, for a few small surfaces.
+                static const char* kMean = getenv("ASURA_SURFLOGMEAN");
+                if (kMean && surflog_on() && strstr(kMean, S("%X", sf->base).substr(0, 1).c_str()) && strstr(kMean, S("%X", sf->base).c_str())) {
+                    D3D11_TEXTURE2D_DESC d; sf->tex->GetDesc(&d);
+                    d.BindFlags = 0; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MiscFlags = 0;
+                    ComPtr<ID3D11Texture2D> st;
+                    if (SUCCEEDED(g_dev->CreateTexture2D(&d, nullptr, &st))) {
+                        g_ctx->CopyResource(st.Get(), sf->tex.Get());
+                        D3D11_MAPPED_SUBRESOURCE ms;
+                        if (SUCCEEDED(g_ctx->Map(st.Get(), 0, D3D11_MAP_READ, 0, &ms))) {
+                            double s[3] = {}; uint64_t n = 0;
+                            const int w = std::min(dx1 * rs, (int)d.Width), h = std::min(dy1 * rs, (int)d.Height);
+                            for (int y = dy0 * rs; y < h; y += 2) {
+                                const uint8_t* row = (const uint8_t*)ms.pData + y * ms.RowPitch;
+                                for (int x = dx0 * rs; x < w; x += 2) {
+                                    if (d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                                        uint16_t hh[4]; memcpy(hh, row + x * 8, 8);
+                                        for (int c = 0; c < 3; c++) { const uint32_t e = (hh[c] >> 10) & 31, m = hh[c] & 1023; uint32_t b = e == 0 ? 0 : ((e + 112) << 23) | (m << 13); float f; memcpy(&f, &b, 4); s[c] += f; }
+                                    } else if (d.Format == DXGI_FORMAT_R8G8B8A8_UNORM || d.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+                                        for (int c = 0; c < 3; c++) s[c] += row[x * 4 + c] / 255.0;
+                                    } else continue;
+                                    n++;
+                                }
+                            }
+                            g_ctx->Unmap(st.Get(), 0);
+                            if (n) fprintf(stderr, "[capmean] f=%llu dest=%X rect=%d,%d-%d,%d fmt=%d mean=%.4f,%.4f,%.4f\n", (unsigned long long)g_frame, sf->base, dx0, dy0, dx1, dy1, (int)d.Format, s[0] / n, s[1] / n, s[2] / n);
+                        }
+                    }
+                }
             }
         }
         g_blitExpScale = 0;
@@ -5820,7 +5901,11 @@ static std::string capture_session_dir(uint64_t frame) {
 }
 static void shot_ring() {
     static const int kN = g_shotRingSize;
-    static const uint64_t kAt = getenv("ASURA_SHOTRINGAT") ? _atoi64(getenv("ASURA_SHOTRINGAT")) : 0;
+    // ASURA_SHOTRINGAT=<frame>, or +<n>: n frames after ASURA_SHOTAFTERFILE's file is first opened (frame counts drift between runs)
+    static const char* kAtS = getenv("ASURA_SHOTRINGAT");
+    static const bool kAtRel = kAtS && kAtS[0] == '+';
+    extern std::atomic<int64_t> g_shotFileFrame;
+    const uint64_t kAt = !kAtS ? 0 : !kAtRel ? (uint64_t)_atoi64(kAtS) : g_shotFileFrame.load() >= 0 ? (uint64_t)g_shotFileFrame.load() + (uint64_t)_atoi64(kAtS + 1) : 0;
     static std::vector<ComPtr<ID3D11Texture2D>> tex; static std::vector<uint64_t> frames; static int next = 0; static uint32_t w = 0, h = 0;
     D3D11_TEXTURE2D_DESC d; g_backTex->GetDesc(&d);
     // Above 1920x1080 each kept frame is scaled down to fit 1920x1080 first: at a 4K output 150 full frames were 5 GB of staging memory
@@ -6198,7 +6283,47 @@ uint64_t gpu_frame_number() { return g_frame; }
 
 void funcprof_frame(uint64_t frame);   // funcprof.cpp (profiling build only)
 void physwatch_tick();                  // hooks.cpp (ASURA_PHYSWATCH)
+// ASURA_FINDPAT=<hex bytes, as they sit in guest memory>: in ASURA_SURFLOG's frames, every ASURA_FINDEVERY frames (default 30),
+// each place in committed guest memory holding them, with the 16 bytes that follow. Finds the structures behind a register value.
+void ue_find_dump(const char* cls);                                          // uescript.cpp
+static void findpat_frame() {
+    {   // ASURA_UEFIND: once, in ASURA_SURFLOG's first frame (or every ASURA_UEFINDEVERY frames in it)
+        static const char* kFind = getenv("ASURA_UEFIND");
+        static const int kEveryF = getenv("ASURA_UEFINDEVERY") ? atoi(getenv("ASURA_UEFINDEVERY")) : 0;
+        static bool done = false;
+        if (kFind && surflog_on() && (!done || (kEveryF > 0 && g_frame % kEveryF == 0))) { done = true; ue_find_dump(kFind); }
+    }
+    static const char* kPat = getenv("ASURA_FINDPAT");
+    if (!kPat || !surflog_on()) return;
+    static const int kEvery = getenv("ASURA_FINDEVERY") ? std::max(1, atoi(getenv("ASURA_FINDEVERY"))) : 30;
+    if (g_frame % kEvery) return;
+    static std::vector<uint8_t> pat;
+    if (pat.empty()) for (const char* c = kPat; c[0] && c[1]; c += 2) { unsigned v; if (sscanf(c, "%2x", &v) == 1) pat.push_back((uint8_t)v); }
+    if (pat.empty()) return;
+    uint64_t a = 0; int hits = 0;
+    while (a < 0x100000000ull && hits < 200) {
+        MEMORY_BASIC_INFORMATION mi;
+        if (!VirtualQuery(g_base + a, &mi, sizeof mi)) break;
+        const uint64_t end = std::min<uint64_t>((uint64_t)((uint8_t*)mi.BaseAddress - g_base) + mi.RegionSize, 0x100000000ull);
+        if (mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            const uint8_t* p0 = g_base + a; const size_t n = (size_t)(end - a);
+            for (const uint8_t* q = p0; n >= pat.size() + 16 && q <= p0 + n - pat.size() - 16; ) {
+                q = (const uint8_t*)memchr(q, pat[0], (size_t)(p0 + n - pat.size() - 16 - q) + 1);
+                if (!q) break;
+                if (!memcmp(q, pat.data(), pat.size())) {
+                    std::string t = S("[findpat] f=%llu at %08X:", (unsigned long long)g_frame, (unsigned)(q - g_base));
+                    for (size_t k = 0; k < pat.size() + 16; k += 4) t += S(" %02X%02X%02X%02X", q[k], q[k + 1], q[k + 2], q[k + 3]);
+                    fprintf(stderr, "%s\n", t.c_str());
+                    if (++hits >= 200) break;
+                }
+                q++;
+            }
+        }
+        a = end;
+    }
+}
 static void do_swap(uint32_t front) {
+    findpat_frame();
     quitmenu_end_frame();                                                   // QUIT GAME: was this frame the main menu?
     funcprof_frame(g_frame);
     if (kGpuProf) gpuprof_mark("present / swap");
@@ -6501,12 +6626,31 @@ static void do_swap(uint32_t front) {
 // with its kind, the values and (LOAD_ALU_CONSTANT) the memory address it read, between the draw lines.
 static void const_watch(const char* kind, uint32_t idx, uint32_t n, const uint32_t* v, uint32_t addr) {
     static const int kC = getenv("ASURA_CONSTWATCH") ? atoi(getenv("ASURA_CONSTWATCH")) : -1;
-    if (kC < 0 || g_trace <= 0) return;
+    if (kC < 0 || (g_trace <= 0 && !surflog_on())) return;                   // a traced frame, or ASURA_SURFLOG's frames
     const uint32_t lo = R_CONST + kC * 4;
     if (idx + n <= lo || idx >= lo + 4) return;
-    std::string s = S("[constwatch] %s regs %X..%X (c%u..c%u) addr=%08X c%d=", kind, idx, idx + n - 1, (idx - R_CONST) / 4, (idx + n - 1 - R_CONST) / 4, addr, kC);
+    std::string s = S("[constwatch] f=%llu d=%llu %s regs %X..%X (c%u..c%u) addr=%08X c%d=", (unsigned long long)g_frame, (unsigned long long)g_drawsFrame, kind, idx, idx + n - 1, (idx - R_CONST) / 4, (idx + n - 1 - R_CONST) / 4, addr, kC);
     for (uint32_t k = 0; k < 4; k++) { const uint32_t r = lo + k; if (r >= idx && r < idx + n) { float f; memcpy(&f, &v[r - idx], 4); s += S("%g%s", f, k < 3 ? "," : ""); } else s += k < 3 ? "-," : "-"; }
     fprintf(stderr, "%s\n", s.c_str());
+}
+// The fixed occlusion answer for a query report at addr (as EVENT_WRITE_ZPD below does): a finished query, its fields still marked
+// 0xFFFFFEED, gets 1000 samples. Called on submission by gpu.cpp's zpd_thread, and by the renderer for what that missed.
+void gpu_zpd_answer(uint32_t addr, int who) {
+    if (!addr) return;
+    // Both the submission scanner and the renderer get here for each query, whichever is first. Only a report still marked unanswered
+    // is touched: the second visitor clearing an answered report (as the renderer does for a starting one) turned the count to 0, and
+    // UE3 hid the object for a frame. Under a lock, count first and markers last, so the game never reads a half-written answer.
+    static std::mutex m;
+    std::lock_guard<std::mutex> lk(m);
+    volatile uint32_t* c = (volatile uint32_t*)phys(addr & ~3u);
+    uint32_t b[8]; for (int k = 0; k < 8; k++) b[k] = c[k];
+    const uint32_t kDone = _byteswap_ulong(0xFFFFFEEDu);
+    const bool end = (b[4] == kDone && b[5] == kDone) || (b[2] == kDone && b[3] == kDone);
+    if (!end) return;
+    c[0] = 1000; c[1] = 0; c[6] = 0; c[7] = 0;
+    c[2] = 0; c[3] = 0; c[5] = 0; c[4] = 1000;
+    if (surflog_on()) fprintf(stderr, "[zpdans] f=%llu %s at %08X%s before %08X %08X %08X %08X %08X %08X %08X %08X\n", (unsigned long long)g_frame, who ? "gpu" : "scan", addr, end ? " end" : "",
+                              _byteswap_ulong(b[0]), _byteswap_ulong(b[1]), _byteswap_ulong(b[2]), _byteswap_ulong(b[3]), _byteswap_ulong(b[4]), _byteswap_ulong(b[5]), _byteswap_ulong(b[6]), _byteswap_ulong(b[7]));
 }
 // ---- packets ----
 void gpu_packet(uint8_t* base, uint32_t op, const uint32_t* b, uint32_t cnt) {
@@ -6606,7 +6750,9 @@ void gpu_packet(uint8_t* base, uint32_t op, const uint32_t* b, uint32_t cnt) {
       case 0x2F: {                                                          // LOAD_ALU_CONSTANT
         uint32_t idx; if (!const_base(b[1], idx)) break;
         uint32_t addr = b[0] & 0x3FFFFFFC, n = b[2] & 0xFFF;
-        if (g_trace > 0) { std::vector<uint32_t> v(n); for (uint32_t k = 0; k < n; k++) v[k] = _byteswap_ulong(*(const uint32_t*)phys(addr + k * 4)); const_watch("LOAD_ALU_CONSTANT", idx, n, v.data(), addr); }
+        if (g_trace > 0 || surflog_on()) { std::vector<uint32_t> v(n); for (uint32_t k = 0; k < n; k++) v[k] = _byteswap_ulong(*(const uint32_t*)phys(addr + k * 4)); const_watch("LOAD_ALU_CONSTANT", idx, n, v.data(), addr); }
+        static const bool kLdcLog = getenv("ASURA_SURFLOGLDC") != nullptr;   // with ASURA_SURFLOG: also each constant load from memory
+        if (kLdcLog && surflog_on()) fprintf(stderr, "[ldc] f=%llu addr=%08X idx=%u n=%u hash=%016llX\n", (unsigned long long)g_frame, addr, idx, n, (unsigned long long)fnv64(phys(addr), n * 4));
         for (uint32_t k = 0; k < n; k++) gpu_reg(idx++, _byteswap_ulong(*(const uint32_t*)phys(addr + k * 4)));
         break; }
       case 0x55: case 0x56: {                                               // SET_CONSTANT2, SET_SHADER_CONSTANTS
@@ -6622,6 +6768,15 @@ void gpu_packet(uint8_t* base, uint32_t op, const uint32_t* b, uint32_t cnt) {
         static const bool kNoFake = getenv("ASURA_NOOCCLUSIONFAKE") != nullptr;
         uint32_t addr = g_regs[0x2325];                                     // RB_SAMPLE_COUNT_ADDR
         if (kNoFake || !addr) break;
+        bool gpu_zpd_ahead();
+        if (gpu_zpd_ahead()) {                                              // answered on submission (gpu.cpp zpd_thread); here only what it missed
+            const uint32_t* q = (const uint32_t*)phys(addr & ~3u); const uint32_t kD = _byteswap_ulong(0xFFFFFEEDu);
+            if ((q[4] == kD && q[5] == kD) || (q[2] == kD && q[3] == kD)) {
+                static int nm = 0; if (nm++ < 10 || surflog_on()) fprintf(stderr, "[gfx] occlusion query at %08X not answered on submission (f=%llu)\n", addr, (unsigned long long)g_frame);
+                gpu_zpd_answer(addr, 1);
+            }
+            break;
+        }
         uint32_t* c = (uint32_t*)phys(addr & ~3u);                          // Total_A/B, ZFail_A/B, ZPass_A/B, StencilFail_A/B
         const uint32_t kDone = _byteswap_ulong(0xFFFFFEEDu);
         bool endZPass = c[4] == kDone && c[5] == kDone, endZFail = c[2] == kDone && c[3] == kDone;

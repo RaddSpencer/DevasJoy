@@ -176,6 +176,58 @@ static void execute(const uint32_t* p, uint32_t n, int depth) {
     }
 }
 
+// Occlusion queries are answered when the game submits them, not when the GPU thread reaches them (ASURA_NOZPDAHEAD=1: the old way).
+// A second thread follows the ring and the indirect buffers it calls as soon as the write pointer moves, tracks RB_SAMPLE_COUNT_ADDR and
+// answers each EVENT_WRITE_ZPD there (xenos.cpp gpu_zpd_answer: the usual fixed "visible" count); the renderer answers only what is
+// still unanswered when it gets there. UE3 does not reissue a query whose answer is pending and hides what it has not seen answered:
+// with the GPU thread a frame or more behind at 60 fps, objects dropped out of the throne room's screen captures in episode 1 for a
+// frame, and the screens flashed brighter (2-3 frames each, every few seconds; never at 30 fps, where the GPU thread keeps up).
+void gpu_zpd_answer(uint32_t addr, int who);   // xenos.cpp
+bool gpu_zpd_ahead() { static const bool k = getenv("ASURA_NOZPDAHEAD") == nullptr; return k; }
+struct ZpdSrc { const uint32_t* p; uint32_t g; uint32_t operator()(uint32_t k) const { return p ? p[k] : rd32(g + k * 4); } };   // a host copy, or guest memory in place
+static void zpd_scan(const ZpdSrc& rd, uint32_t n, int depth, uint32_t& sa) {
+    for (uint32_t i = 0; i < n;) {
+        const uint32_t h = rd(i), type = h >> 30;
+        if (type == 0) {
+            const uint32_t r = h & 0x7FFF, c = ((h >> 16) & 0x3FFF) + 1; const bool one = (h >> 15) & 1;
+            if (one ? r == 0x2325 : (r <= 0x2325 && 0x2325 < r + c)) { const uint32_t k = one ? c - 1 : 0x2325 - r; if (i + 1 + k < n) sa = rd(i + 1 + k); }
+            i += 1 + c;
+        } else if (type == 1) {
+            if (i + 2 < n) { if ((h & 0x7FF) == 0x2325) sa = rd(i + 1); if (((h >> 11) & 0x7FF) == 0x2325) sa = rd(i + 2); }
+            i += 3;
+        } else if (type == 2) {
+            i += 1;
+        } else {
+            const uint32_t c = ((h >> 16) & 0x3FFF) + 1, op = (h >> 8) & 0x7F;
+            if (i + 1 + c > n) return;
+            if ((op == 0x3F || op == 0x37) && depth < 4) {                       // INDIRECT_BUFFER: read in place
+                const uint32_t base = phys(rd(i + 1) & ~3u), dw = rd(i + 2) & 0xFFFFF;
+                if (dw && dw <= 0x400000) zpd_scan(ZpdSrc{ nullptr, base }, dw, depth + 1, sa);
+            } else if (op == 0x2D && ((rd(i + 1) >> 16) & 0xFF) == 4) {          // SET_CONSTANT to registers
+                const uint32_t idx = 0x2000 + (rd(i + 1) & 0x7FF);
+                if (idx <= 0x2325 && 0x2325 < idx + c - 1) sa = rd(i + 2 + (0x2325 - idx));
+            } else if (op == 0x5B && sa) {
+                gpu_zpd_answer(sa, 0);
+            }
+            i += 1 + c;
+        }
+    }
+}
+static void zpd_thread() {
+    const uint32_t ring = phys(g_gpu.ringBase), dw = (8u << g_gpu.ringLog2) / 4, mask = dw - 1;
+    uint32_t rptr = 0, sa = 0; int idle = 0;
+    std::vector<uint32_t> buf;
+    for (;;) {
+        const uint32_t wptr = rd32(reg_addr(0x01C5)) & mask;
+        if (wptr == rptr) { if (idle < 2000) { idle++; std::this_thread::yield(); } else Sleep(1); continue; }
+        idle = 0;
+        const uint32_t pend = (wptr - rptr) & mask;
+        buf.resize(pend);
+        for (uint32_t k = 0; k < pend; k++) buf[k] = rd32(ring + ((rptr + k) & mask) * 4);
+        zpd_scan(ZpdSrc{ buf.data(), 0 }, pend, 0, sa);
+        rptr = wptr;
+    }
+}
 static void gpu_thread() {
     g_gpuThread = make_host_guest_thread("gpu");
     const uint32_t ring = phys(g_gpu.ringBase), dw = (8u << g_gpu.ringLog2) / 4, mask = dw - 1;
@@ -275,7 +327,7 @@ static void VdSetGraphicsInterruptCallback_(PPCContext& ctx, uint8_t*) {
 static void VdInitializeRingBuffer_(PPCContext& ctx, uint8_t*) {
     g_gpu.ringBase = ctx.r3.u32; g_gpu.ringLog2 = ctx.r4.u32;
     static std::atomic<bool> started{false};
-    if (!started.exchange(true)) std::thread(gpu_thread).detach();
+    if (!started.exchange(true)) { std::thread(gpu_thread).detach(); if (gpu_zpd_ahead()) { std::thread(zpd_thread).detach(); LOG("[gpu] occlusion queries answered on submission (ASURA_NOZPDAHEAD=1: off)\n"); } }
 }
 static void VdEnableRingBufferRPtrWriteBack_(PPCContext& ctx, uint8_t*) { g_gpu.wbAddr = ctx.r3.u32; LOG("[gpu] rptr write-back %08X\n", ctx.r3.u32); }
 static void VdSetSystemCommandBufferGpuIdentifierAddress_(PPCContext& ctx, uint8_t*) { LOG("[gpu] identifier address %08X\n", ctx.r3.u32); }

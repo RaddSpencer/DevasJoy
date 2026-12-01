@@ -845,3 +845,33 @@ A real fifth item would mean unpacking the compressed package that holds the mov
 - **Switches:** `ASURA_NOQUITMENU=1` turns it off. `ASURA_QMDEBUG=1` logs the menu's text and bar draws while QUIT GAME is selected.
 
 Checked with scripted input (`logs\quit3`): EXTRAS -> QUIT GAME -> Up to EXTRAS -> QUIT GAME -> Down wraps to NEW GAME -> Up wraps to EXTRAS -> QUIT GAME -> A, and the game closed.
+
+### Throne room screens flashing at 60 fps: occlusion queries answered on submission (2026-12-01)
+
+The user's episode 1 run (F9 capture f9_37961, shots 038037/038040): the throne room's portrait screens (Olga, Deus) flashed brighter
+and looked sharper for 2-3 frames every few seconds. Only at 60 fps, and only in some runs; never at 30, never with the F9 ring on.
+
+The screens show three SceneCapture2DComponents (FrameRate 30, found with `ASURA_UEFIND=SceneCapture2DComponent`) rendered into
+E88F000/E763000/E1FE000 (addresses move between runs). `ASURA_SURFLOGMEAN` (mean colour of each resolve into them) showed single
+captures about 3% brighter, and the draw lists of those captures (`ASURA_SURFLOGDRAWS`) were missing objects: four 832001A1 draws, a
+691C20A2 one, and two of the three ps-less 206273BC draws (UE3's occlusion boxes). UE3 does not reissue a query whose answer is still
+pending and hides what it has not seen answered. The host answered each EVENT_WRITE_ZPD ("visible", 1000 samples) only when the GPU
+thread reached the packet; at 60 fps that thread is often a frame behind, so the game sometimes read a capture's query before it was
+answered and dropped the objects for that capture. Ruled out on the way: the screens' own draw (identical constants), the captures'
+cameras and viewports, the post process (a stale c270 looked guilty: it only marks frames by what was drawn before), capture rate
+(FrameRate 60 at runtime: the flashes went on).
+
+Fix (gpu.cpp zpd_thread): a second thread follows the ring and the indirect buffers it calls as soon as the write pointer moves, tracks
+RB_SAMPLE_COUNT_ADDR (type-0/1 writes and SET_CONSTANT to registers) and answers each EVENT_WRITE_ZPD at once (xenos.cpp
+gpu_zpd_answer). The renderer answers only reports still marked 0xFFFFFEED when it gets there. Only a marked report is touched, under a
+lock, count first: the first version cleared reports the other side had already answered, which read as 0 samples and made it worse.
+Result: blips (one capture >1.2% brighter than both neighbours) 62 of 987 captures before, 0 of 874 after; on screen 15 before, 0 after.
+`ASURA_NOZPDAHEAD=1` goes back to answering on the GPU thread.
+
+Debug switches added for this (all off unless set; `ASURA_SURFLOG=<from>-<to>` frames counted from `ASURA_SHOTAFTERFILE`'s file):
+`[surfbind]` binds of resolved surfaces and resolves in the window; `ASURA_SURFLOGVS=<vs hashes>` those draws' constants (`[svc]`,
+`ASURA_SURFLOGPSALL` for all of them); `ASURA_SURFLOGDRAWS` every draw with shaders, target, viewport and c270 (`[sdraw]`);
+`ASURA_SURFLOGLDC` constant loads from memory; `ASURA_SURFLOGMEAN=<bases>` resolve means; `ASURA_CONSTWATCH` now also in the window;
+`ASURA_FORCECONST=<reg>=<float>` pins a constant component; `ASURA_FINDPAT=<hex>` searches guest memory; `ASURA_UEFIND=<class>` lists
+UE3 objects of a class with their float/int/bool properties (`ASURA_UEFINDSET=<prop>=<float>`, `ASURA_UEFINDSETBOOL=<prop>` to change them);
+`ASURA_SHOTRINGAT=+N` (N frames after the `ASURA_SHOTAFTERFILE` file); `ASURA_SURFOFFLOG`.
