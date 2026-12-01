@@ -3375,7 +3375,18 @@ static std::atomic<uint64_t> g_qmRowFrame{0};
 static std::atomic<bool> g_qmActive{false};                                  // QUIT GAME selected
 static const float kQmRow0 = -0.09486f, kQmRowStep = -0.09555f;
 static bool quitmenu_enabled() { static const bool on = getenv("ASURA_NOQUITMENU") == nullptr; return on; }
-static bool quitmenu_menu_up() { return quitmenu_enabled() && g_titleMenuTick.load() + 3 >= g_frame && g_qmRowFrame.load() + 3 >= g_frame; }
+// The main menu counts as up for a frame only when that frame drew the menu's NEW GAME label (156EA286 at y -0.0457: the PRESS START screen
+// has its bar near the same rows but no labels), drew no dialog panel (4213EBD9 at x -1.0008: "Load successful", the DLC check, "Return to
+// the title screen?"), and the title menu says it is ready (bFinishSaveAndLoad and bEnableInput, uescript.cpp). Judged at the swap
+// (quitmenu_end_frame) from what the frame drew; the row is the frame's first bar (a dialog draws its own bar after the menu's).
+std::atomic<bool> g_titleMenuReady{false};                                   // uescript.cpp
+static int s_qmBarRow = -1, s_qmBarDraws = 0; static bool s_qmLabel = false, s_qmPanel = false;
+static void quitmenu_end_frame() {
+    const bool ok = s_qmLabel && !s_qmPanel && s_qmBarRow >= 0 && g_titleMenuReady.load() && g_titleMenuTick.load() + 3 >= g_frame;
+    if (ok) { g_qmRow = s_qmBarRow; g_qmRowFrame = g_frame; }
+    s_qmBarRow = -1; s_qmBarDraws = 0; s_qmLabel = s_qmPanel = false;
+}
+static bool quitmenu_menu_up() { return quitmenu_enabled() && g_qmRowFrame.load() + 1 >= g_frame; }
 int quitmenu_row() { return quitmenu_menu_up() ? g_qmRow.load() : -1; }       // for xam.cpp
 bool quitmenu_active() { return g_qmActive.load(); }
 void quitmenu_set(bool on) {
@@ -3391,10 +3402,13 @@ static int quitmenu_draw_kind(uint32_t vsHash) {
     if (!quitmenu_enabled() || (vsHash != 0x4213EBD9u && vsHash != 0x156EA286u) || g_titleMenuTick.load() + 3 < g_frame) return 0;
     float x, y; memcpy(&x, &g_regs[R_CONST + 36], 4); memcpy(&y, &g_regs[R_CONST + 37], 4);
     if (vsHash == 0x4213EBD9u && fabsf(x + 0.0008594f) < 0.0001f && y < -0.04f && y > -0.43f) {
+        if (++s_qmBarDraws > 2) return 0;                                   // the menu's bar is the frame's first two; later ones are a dialog's
         const int row = (int)lroundf((y - kQmRow0) / kQmRowStep);
-        if (row >= 0 && row <= 3) { g_qmRow = row; g_qmRowFrame = g_frame; }
+        if (s_qmBarDraws == 1) s_qmBarRow = (row >= 0 && row <= 3) ? row : -1;
         return 1;
     }
+    if (vsHash == 0x4213EBD9u && fabsf(x + 1.000781f) < 0.002f) { s_qmPanel = true; return 0; }   // a dialog panel's edge
+    if (vsHash == 0x156EA286u && fabsf(y + 0.04569f) < 0.006f && x < 0.0f && x > -0.5f) { s_qmLabel = true; return 0; }   // the NEW GAME label
     if (vsHash == 0x156EA286u && fabsf(x + 0.99766f) < 0.003f && fabsf(y + 0.65694f) < 0.01f) return 2;   // the hint text (left-aligned box)
     return 0;
 }
@@ -3416,22 +3430,30 @@ bool quitmenu_picture(int w, int h, std::vector<uint8_t>& rgba, uint64_t& versio
     SetBkMode(dc, TRANSPARENT);
     auto font = [&](float emOfHeight, int weight) { return CreateFontW(-(int)lroundf(h * emOfHeight), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, VARIABLE_PITCH | FF_ROMAN, L"Times New Roman"); };
     HFONT fLabel = font(0.036f, FW_NORMAL), fHint = font(0.036f, FW_NORMAL);
-    auto text = [&](HFONT f, const wchar_t* s, float centreY) {             // centred on the screen, with a dark shadow as the game's labels have
-        SelectObject(dc, f);
+    // Two passes, as the game draws its labels: a black outline (the label four times offset by about 0.26% of the height, here in eight
+    // directions so curves stay even), then the text. The hint line is a single draw in the game, without an outline.
+    const float labelY = (1.0f - (kQmRow0 + 4 * kQmRowStep)) * 0.5f, hintY = (1.0f + 0.6986f) * 0.5f;
+    auto text = [&](HFONT f, const wchar_t* s, float centreY, int dx, int dy) {   // white, centred on the screen
+        SelectObject(dc, f); SetTextColor(dc, RGB(255, 255, 255));
         const int cy = (int)lroundf(centreY * h), half = (int)lroundf(h * 0.03f);
-        RECT sh{ 1, cy - half + 1, w + 1, cy + half + 1 }; SetTextColor(dc, RGB(1, 1, 1)); DrawTextW(dc, s, -1, &sh, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        RECT r{ 0, cy - half, w, cy + half }; SetTextColor(dc, RGB(236, 232, 224)); DrawTextW(dc, s, -1, &r, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        RECT r{ dx, cy - half + dy, w + dx, cy + half + dy }; DrawTextW(dc, s, -1, &r, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     };
-    text(fLabel, L"QUIT GAME", (1.0f - (kQmRow0 + 4 * kQmRowStep)) * 0.5f);
-    if (active) text(fHint, L"Quit the game.", (1.0f + 0.6986f) * 0.5f);
+    const int o = std::max(1, (int)lroundf(h * 0.0026f)), od = std::max(1, (int)lroundf(o * 0.7071f));
+    const int offs[8][2] = { { -o, 0 }, { o, 0 }, { 0, -o }, { 0, o }, { -od, -od }, { od, -od }, { -od, od }, { od, od } };
+    for (auto& d : offs) text(fLabel, L"QUIT GAME", labelY, d[0], d[1]);
+    GdiFlush();
+    std::vector<uint8_t> outline((size_t)w * h);
+    { const uint8_t* src = (const uint8_t*)bits; for (size_t i = 0; i < (size_t)w * h; i++) outline[i] = src[i * 4 + 1]; }
+    memset(bits, 0, (size_t)w * h * 4);
+    text(fLabel, L"QUIT GAME", labelY, 0, 0);
+    if (active) text(fHint, L"Quit the game.", hintY, 0, 0);
     GdiFlush();
     rgba.resize((size_t)w * h * 4);
     const uint8_t* src = (const uint8_t*)bits;
-    for (size_t i = 0; i < (size_t)w * h; i++) {                            // text only: alpha from coverage (the shadow is near black, so its own alpha)
-        const uint8_t b = src[i * 4], g = src[i * 4 + 1], r = src[i * 4 + 2];
-        const uint8_t a = (uint8_t)std::max<int>(r, std::max(g, b));
-        const bool shadow = r == 1 && g == 1 && b == 1;
-        rgba[i * 4] = shadow ? 0 : r; rgba[i * 4 + 1] = shadow ? 0 : g; rgba[i * 4 + 2] = shadow ? 0 : b; rgba[i * 4 + 3] = shadow ? 160 : a;
+    for (size_t i = 0; i < (size_t)w * h; i++) {                            // premultiplied: the text's colour, alpha the text or its outline
+        const uint32_t t = src[i * 4 + 1];
+        rgba[i * 4] = (uint8_t)(t * 236 / 255); rgba[i * 4 + 1] = (uint8_t)(t * 232 / 255); rgba[i * 4 + 2] = (uint8_t)(t * 224 / 255);
+        rgba[i * 4 + 3] = (uint8_t)std::max<uint32_t>(t, outline[i]);
     }
     SelectObject(dc, oldBmp); DeleteObject(fLabel); DeleteObject(fHint); DeleteObject(bmp); DeleteDC(dc);
     return true;
@@ -4333,7 +4355,7 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
     if (qmKind == 2 && g_qmActive.load()) return;                           // the game's hint is replaced while QUIT GAME is selected
     {   // ASURA_QMDEBUG: each vs 4213EBD9 draw while QUIT GAME is selected (finding the hint line)
         static const bool kDbg = getenv("ASURA_QMDEBUG") != nullptr; static int nd = 0;
-        if (kDbg && g_qmActive.load() && nd < 200 && (g_vsHash == 0x4213EBD9u || g_vsHash == 0x156EA286u)) { nd++; float x, y; memcpy(&x, &g_regs[R_CONST + 36], 4); memcpy(&y, &g_regs[R_CONST + 37], 4);
+        if (kDbg && (g_qmActive.load() || g_frame % 30 == 0) && nd < 4000 && g_titleMenuTick.load() + 3 >= g_frame && (g_vsHash == 0x4213EBD9u || g_vsHash == 0x156EA286u)) { nd++; float x, y; memcpy(&x, &g_regs[R_CONST + 36], 4); memcpy(&y, &g_regs[R_CONST + 37], 4);
             fprintf(stderr, "[qmdebug] f=%llu vs=%08X num=%u c9=%.7g,%.7g kind=%d\n", (unsigned long long)g_frame, g_vsHash, num, x, y, qmKind); }
     }
     // (a batched memexport is applied when this draw reads memory it may write: vertex streams, indices, textures; mx_flush_if_overlaps)
@@ -6177,6 +6199,7 @@ uint64_t gpu_frame_number() { return g_frame; }
 void funcprof_frame(uint64_t frame);   // funcprof.cpp (profiling build only)
 void physwatch_tick();                  // hooks.cpp (ASURA_PHYSWATCH)
 static void do_swap(uint32_t front) {
+    quitmenu_end_frame();                                                   // QUIT GAME: was this frame the main menu?
     funcprof_frame(g_frame);
     if (kGpuProf) gpuprof_mark("present / swap");
     physwatch_tick();

@@ -828,13 +828,20 @@ The main menu (NEW GAME, EPISODE MENU, OPTIONS, EXTRAS) is a Scaleform movie (`B
 - EXTRAS is a separate movie (`BCGFxUI_Collection`) with six fixed widgets.
 
 A real fifth item would mean unpacking the compressed package that holds the movie, editing its ActionScript, and repacking. So the host adds the row (xenos.cpp `quitmenu_*`, xam.cpp, uescript.cpp):
+- **When the menu counts as up:** judged per frame at the swap (`quitmenu_end_frame`). The frame must draw the NEW GAME label (156EA286 at y -0.0457) and no dialog panel (4213EBD9 at x -1.0008), and the title menu must report `bFinishSaveAndLoad` and `bEnableInput` (read in the script hook). Otherwise the label would show:
+  - on PRESS START, whose bar sits near the menu rows;
+  - over "Load successful" and the DLC check;
+  - over the menu's own "Return to the title screen?" dialog. That dialog draws its own bar after the menu's, so only the frame's first two bar draws count.
 - **Where the cursor is:** from the red highlight bar. It is two draws of vs 4213EBD9 with c9 = (-0.00086, y, 0, 1); y is the row's centre in NDC, -0.0949 - row * 0.0955 (found with `ASURA_DRAWVERTS` / `ASURA_DRAWVERTSC` on a traced frame). The script hook notes when the title menu ticks (`g_titleMenuTick`), so this only applies on the main menu.
-- **Selecting it:** Down with the bar on EXTRAS (row 3) selects QUIT GAME. That Down is kept from the game until released, so the game's cursor stays on EXTRAS.
+- **Selecting it:** Down with the bar on EXTRAS (row 3), or Up with it on NEW GAME (row 0), selects QUIT GAME. That press is kept from the game until released, so the game's cursor stays on that row (`from` in xam.cpp).
 - **While it is selected:**
   - the bar's two draws get c9.y for row 4, so the game's own bar and glow show on QUIT GAME;
   - the game's hint text (vs 156EA286, its box at c9 (-0.998, -0.657)) is left out;
-  - the game sees no input: Up goes back to EXTRAS, Down goes to the game (which wraps to NEW GAME), B goes to the game, and A closes the game (WM_CLOSE, as closing the window).
-- **The label and hint:** "QUIT GAME" in row 4 and "Quit the game." are drawn over the picture in Times New Roman with a dark shadow (`quitmenu_picture`, under the Options overlay). They are English only for now.
+  - the game sees no input. The direction back toward `from` (Up after coming from EXTRAS, Down after coming from NEW GAME) returns there. The other direction goes to the game, which wraps past its own end to the next row. B goes to the game, and A closes the game (WM_CLOSE, as closing the window).
+- **The label and hint:** "QUIT GAME" in row 4 and "Quit the game." are drawn over the picture in Times New Roman (`quitmenu_picture`, under the Options overlay).
+  - The label has a black outline, as the game's labels do: the game draws each label six times, four offset by about 0.26% of the screen height. Here the label is drawn at eight offsets of that size for the outline's coverage, then the text on top.
+  - The hint, a single draw in the game, has no outline.
+  - Both are English only for now.
 - **Switches:** `ASURA_NOQUITMENU=1` turns it off. `ASURA_QMDEBUG=1` logs the menu's text and bar draws while QUIT GAME is selected.
 
 Checked with scripted input (`logs\quit3`): EXTRAS -> QUIT GAME -> Up to EXTRAS -> QUIT GAME -> Down wraps to NEW GAME -> Up wraps to EXTRAS -> QUIT GAME -> A, and the game closed.

@@ -345,8 +345,10 @@ static void XamInputGetState_(PPCContext& ctx, uint8_t*) {
     {   // QUIT GAME, a fifth row on the main menu (xenos.cpp quitmenu_*): Down on EXTRAS selects it. While it is selected the game sees nothing;
         // Up goes back to EXTRAS (the game's cursor never left it), Down hands over to the game (which wraps to NEW GAME), B goes to the game
         // (back to the title), A closes the game. A Down or Up the host acted on is kept from the game until it is let go (no repeats).
+        // It is also reached by Up from NEW GAME (the game's cursor then stays on NEW GAME, so from QUIT GAME Down goes back there and Up
+        // hands over to the game, which wraps to EXTRAS). `from` is the row the game's cursor stayed on.
         int quitmenu_row(); bool quitmenu_active(); void quitmenu_set(bool); void quitmenu_quit();
-        static int prevDir = 0; static bool prevA = false, prevB = false, swallow = false;
+        static int prevDir = 0, from = 3; static bool prevA = false, prevB = false, swallow = false;
         const uint16_t btn = rd16(st + 4);
         const int16_t lx = (int16_t)rd16(st + 8), ly = (int16_t)rd16(st + 10);
         const int dir = ((btn & 0x0002) || ly < -16000) ? 1 : ((btn & 0x0001) || ly > 16000) ? -1 : 0;   // 1 down, -1 up
@@ -357,11 +359,13 @@ static void XamInputGetState_(PPCContext& ctx, uint8_t*) {
         bool neutral = false;
         if (row < 0) { if (quitmenu_active()) quitmenu_set(false); swallow = false; }
         else if (!quitmenu_active()) {
-            if (row == 3 && dirEdge && dir == 1) { quitmenu_set(true); swallow = true; }
+            if (row == 3 && dirEdge && dir == 1) { quitmenu_set(true); swallow = true; from = 3; }
+            else if (row == 0 && dirEdge && dir == -1) { quitmenu_set(true); swallow = true; from = 0; }
         } else {
             neutral = true;
-            if (dirEdge && dir == -1) { quitmenu_set(false); swallow = true; }
-            else if (dirEdge && dir == 1) { quitmenu_set(false); neutral = false; swallow = false; }   // the game moves on from EXTRAS
+            const int back = from == 3 ? -1 : 1;                                // the way back to the row the game's cursor stayed on
+            if (dirEdge && dir == back) { quitmenu_set(false); swallow = true; }
+            else if (dirEdge && dir == -back) { quitmenu_set(false); neutral = false; swallow = false; }   // the game moves on, wrapping past its ends
             else if (bEdge) { quitmenu_set(false); neutral = false; }
             else if (aEdge) quitmenu_quit();
         }

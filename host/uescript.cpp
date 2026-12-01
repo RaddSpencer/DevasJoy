@@ -891,7 +891,13 @@ PPC_FUNC(sub_82260F60) {
     const uint32_t tCls = readable(tSelf, 0x40) ? rd32(tSelf + kClassOff) : 0;
     auto kit = kinds.find(tCls);
     if (kit == kinds.end()) { const std::string n = ue_obj_name(tCls); kit = kinds.emplace(tCls, n == "BCGFxUI_Advertise" ? 2 : n == "BCGFxUI_TitleMenu" ? 3 : 0).first; }
-    if (kit->second == 3) { extern std::atomic<uint64_t> g_titleMenuTick; g_titleMenuTick = gpu_frame_number(); }   // the main menu is up (QUIT GAME, xenos.cpp)
+    if (kit->second == 3) {                                                 // the title menu (QUIT GAME, xenos.cpp): ticking, and done loading?
+        extern std::atomic<uint64_t> g_titleMenuTick; extern std::atomic<bool> g_titleMenuReady;
+        g_titleMenuTick = gpu_frame_number();
+        uint32_t mF = 0, mE = 0;
+        const int oF = ue_field_offset(tCls, "bFinishSaveAndLoad", &mF), oE = ue_field_offset(tCls, "bEnableInput", &mE);
+        g_titleMenuReady = oF >= 0 && oE >= 0 && mF && mE && (rd32(tSelf + oF) & mF) && (rd32(tSelf + oE) & mE);
+    }
     // Story Mode: the help popups (BCGFxUI_Advertise with bUsePause: the game waits for A, such as episode 3's Synchronic tutorial)
     // are closed as soon as they take input: A is pressed once bInputNext is set (the "A Close" hint, about a second after opening;
     // an A before that is ignored, and setting bInputNext early didn't help: logs\endsync2).
