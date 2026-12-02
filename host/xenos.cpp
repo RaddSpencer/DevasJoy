@@ -1701,6 +1701,15 @@ static void translate_shader(const std::vector<uint32_t>& code, bool isVs, uint3
         // speck after bloom and tone mapping (the planet at the start of episode 1, Asura's armour).
         src += " if(vpW.w>0.5) { oC[0].rgb=min(max(oC[0].rgb,0.0),31.875); oC[0].a=saturate(oC[0].a); }\n";
         // BCR2_DBGPS="<ps hash>:<hlsl float4 expr>" replaces that pixel shader's first output, to view one input at a time
+        if (const char* rp = getenv("ASURA_PSREPLACE")) {                    // "<ps hash>|<text>|<replacement>[^...]" (experiment): edit that shader's HLSL
+            for (const std::string& item : [&] { std::vector<std::string> v; std::string s = rp; size_t a = 0, b; while ((b = s.find('^', a)) != std::string::npos) { v.push_back(s.substr(a, b - a)); a = b + 1; } v.push_back(s.substr(a)); return v; }()) {
+                const size_t b1 = item.find('|'), b2 = b1 == std::string::npos ? b1 : item.find('|', b1 + 1);
+                if (b2 == std::string::npos || item.substr(0, b1) != S("%016llX", (unsigned long long)h)) continue;
+                const std::string from = item.substr(b1 + 1, b2 - b1 - 1), to = item.substr(b2 + 1);
+                int n = 0; for (size_t p = 0; (p = src.find(from, p)) != std::string::npos; p += to.size(), n++) src.replace(p, from.size(), to);
+                fprintf(stderr, "[gfx] ps %016llX: replaced %d x '%s'\n", (unsigned long long)h, n, from.c_str());
+            }
+        }
         if (const char* dbg = getenv("ASURA_DBGPS")) {
             std::string ds = dbg, hs = S("%016llX:", (unsigned long long)h);
             if (ds.rfind(hs, 0) == 0) { src += " oC[0]=" + ds.substr(hs.size()) + ";\n"; fprintf(stderr, "[gfx] debug override on ps %s\n", hs.c_str()); }
@@ -2325,8 +2334,26 @@ struct Surface {
     ComPtr<ID3D11Texture2D> rawTex; ComPtr<ID3D11RenderTargetView> rawRtv; ComPtr<ID3D11ShaderResourceView> rawSrv;
     uint64_t guestHash = 0;
     bool swapped = false;
+    uint32_t mips = 1;                                                      // render-scale mip chain (surface_mips), rebuilt when dirty
+    bool mipsDirty = false;
 };
 static std::map<uint32_t, Surface*> g_surfaces;
+// Above render scale 1, filterable colour surfaces get 1 + log2(scale) mip levels, the last at the console's own size, rebuilt lazily after a
+// write. The game's downsampling passes (bloom, depth of field) place their taps for a 1280x720 source: on a 2560x1440 one each tap caught a
+// quarter of the texels it should average, and small highlights sparkled and streaked through the post-processed image, worse at higher
+// scales (user report, episode 1 throne room walls). Filtered, derivative-based reads of a surface may now use the chain, so those passes
+// average as on the console while 1:1 reads keep the full detail. ASURA_NOSURFMIPS=1 for the old way.
+static uint32_t surface_mips(DXGI_FORMAT fmt) {
+    static const bool kOff = getenv("ASURA_NOSURFMIPS") != nullptr;
+    if (kOff || g_resScale <= 1) return 1;
+    switch (fmt) {
+      case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R11G11B10_FLOAT:
+      case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: break;
+      default: return 1;
+    }
+    uint32_t n = 1; for (int sc = g_resScale; sc > 1; sc >>= 1) n++;
+    return n;
+}
 
 static uint64_t guest_sample_hash(uint32_t addr, uint32_t size) {
     // sparse: enough to notice the guest overwriting a resolve destination with new CPU data
@@ -2358,10 +2385,14 @@ static Surface* make_surface(uint32_t base, uint32_t pitch, uint32_t height, uin
         }
     }
     Surface* s = new Surface(); s->base = base; s->end = base + bytes; s->w = pitch; s->h = height; s->pitch = pitch; s->fmt = fmt;
-    D3D11_TEXTURE2D_DESC d{}; d.Width = pitch * g_resScale; d.Height = height * g_resScale; d.MipLevels = 1; d.ArraySize = 1; d.Format = fmt; d.SampleDesc.Count = 1;
+    s->mips = surface_mips(fmt);
+    D3D11_TEXTURE2D_DESC d{}; d.Width = pitch * g_resScale; d.Height = height * g_resScale; d.MipLevels = s->mips; d.ArraySize = 1; d.Format = fmt; d.SampleDesc.Count = 1;
     d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    if (s->mips > 1) d.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
     g_dev->CreateTexture2D(&d, nullptr, &s->tex);
+    if (!s->tex && s->mips > 1) { s->mips = 1; d.MipLevels = 1; d.MiscFlags = 0; g_dev->CreateTexture2D(&d, nullptr, &s->tex); }
     if (!s->tex) { delete s; return nullptr; }
+    d.MipLevels = 1; d.MiscFlags = 0;                                       // the depth twin below has no chain
     g_dev->CreateRenderTargetView(s->tex.Get(), nullptr, &s->rtv);
     g_dev->CreateShaderResourceView(s->tex.Get(), nullptr, &s->srv);
     if (fmt == DXGI_FORMAT_R32_FLOAT) {
@@ -2498,6 +2529,7 @@ struct HostTex {
     ComPtr<ID3D11ShaderResourceView> srvSigned;                             // the same texels read as signed (SNORM), made on first use
     DXGI_FORMAT view = DXGI_FORMAT_UNKNOWN; uint32_t faces = 1;
     uint64_t hash = 0, lastFrame = ~0ull, mxEpoch = 0; uint32_t hostW = 0, hostH = 0, levels = 0;
+    uint64_t sparse = 0;                                                    // sparse_hash of the contents last uploaded (large textures)
     bool white = false;                                                     // DXT5 that is white wherever it is not transparent (font pages)
     HostTex* mod = nullptr;                                                 // a replacement from the mods folder for the current contents
 };
@@ -2523,6 +2555,12 @@ static ComPtr<ID3D11ShaderResourceView> make_srv(ID3D11Texture2D* tex, DXGI_FORM
 }
 static std::unordered_map<uint64_t, HostTex*> g_texCache;
 
+// 8 bytes out of every 512: the per-frame check of a large texture (sparse_check in get_texture).
+static uint64_t sparse_hash(uint32_t addr, uint32_t size) {
+    uint64_t h = 0x84222325CBF29CE4ull;
+    for (uint32_t o = 0; o + 8 <= size; o += 512) { uint64_t v; memcpy(&v, phys(addr + o), 8); h = (h ^ v) * 0x100000001B3ull; }
+    return h;
+}
 static uint64_t range_hash(uint32_t addr, uint32_t size) {
     uint64_t h = 0xCBF29CE484222325ull;
     for (uint32_t o = 0; o + 8 <= size; o += 32) { uint64_t v; memcpy(&v, phys(addr + o), 8); h = (h ^ v) * 0x100000001B3ull; }
@@ -3120,8 +3158,22 @@ static HostTex* get_texture(const FetchInfo& fi) {
         store[s].offset = mipBytes; store[s].pitchBlocks = pb; store[s].rowBytes = rb; store[s].stride = align_up(rb * mrows, 4096);
         mipBytes += store[s].stride * fi.faces;
     }
+    // Which textures changed. Hashing every bound texture in full every frame (a quarter of its bytes, so every cache line) took 20-38 ms
+    // of a frame in texture-heavy scenes with nothing to upload (episode 1 baseline). Large ones are now checked with a sparse hash each frame
+    // (8 bytes in 512: streamed mips and memexport moves rewrite whole levels) and in full once every 64 frames, staggered, so a small
+    // CPU-side change still shows within about a second. Up to 32 KB: in full every frame, as before. ASURA_FULLTEXHASH=1: always in full.
+    static const bool kFullHash = getenv("ASURA_FULLTEXHASH") != nullptr;
+    const bool large = !kFullHash && (uint64_t)total + mipBytes > 32 * 1024;
+    uint64_t sp = 0;
+    if (large) {
+        sp = sparse_hash(fi.base, total);
+        if (mipBytes) sp ^= sparse_hash(fi.mipBase, mipBytes) * 0x9E3779B97F4A7C15ull;
+        const bool fullDue = ((g_frame + (key >> 7)) & 63) == 0;
+        if ((ht->srv || ht->mod) && ht->hash && sp == ht->sparse && !fullDue) return ht->mod ? ht->mod : ht;
+    }
     uint64_t h = range_hash(fi.base, total);
     if (mipBytes) h ^= range_hash(fi.mipBase, mipBytes) * 0x9E3779B97F4A7C15ull;
+    ht->sparse = sp;
     if (fi.fmt == 6 && fi.w == 256 && fi.h == 256 && fi.faces == 1) {
         static std::set<uint64_t> seenAtlas;
         if (seenAtlas.insert(key ^ h).second) fprintf(stderr, "[buttons] 256x256 RGBA texture at %08X hash %016llX%s\n", fi.base, (unsigned long long)h, (kButtonAtlasHash && h == kButtonAtlasHash) ? " (the button atlas)" : "");
@@ -3182,6 +3234,13 @@ static HostTex* get_texture(const FetchInfo& fi) {
         }
     }
     const uint32_t levels = maxLevel + 1;
+    {   // ASURA_MIPLOG=1: each large texture (256 and up) uploaded with fewer mip levels than its size allows, once per address and level count
+        static const bool kMipLog = getenv("ASURA_MIPLOG") != nullptr;
+        static std::set<uint64_t> seenMip;
+        const uint32_t full = log2_ceil(std::max(fi.w, fi.h)) + 1;
+        if (kMipLog && std::max(fi.w, fi.h) >= 256 && levels < full && seenMip.insert((uint64_t)fi.base << 8 | levels).second)
+            fprintf(stderr, "[miplog] f=%llu base=%08X %ux%u fmt=%u levels=%u of %u mipBase=%08X packed=%d tiled=%d\n", (unsigned long long)g_frame, fi.base, fi.w, fi.h, fi.fmt, levels, full, fi.mipBase, (int)fi.packed, (int)fi.tiled);
+    }
     bool same = ht->tex && ht->hostW == hw && ht->hostH == hh && ht->levels == levels;
     if (!same) {
         ht->tex.Reset(); ht->srv.Reset(); ht->srvSigned.Reset();
@@ -3328,7 +3387,7 @@ static ID3D11RasterizerState* get_rs(uint32_t mode, bool rect, bool clipOff, flo
     g_dev->CreateRasterizerState(&d, &e);
     return e.Get();
 }
-static ID3D11SamplerState* get_sampler(const uint32_t* tf, const TexUse& u) {
+static ID3D11SamplerState* get_sampler(const uint32_t* tf, const TexUse& u, uint32_t surfMips = 0) {
     uint32_t cx = (tf[0] >> 10) & 7, cy = (tf[0] >> 13) & 7, cz = (tf[0] >> 16) & 7;
     uint32_t mag = u.magf >= 0 ? u.magf : (tf[3] >> 19) & 3, min = u.minf >= 0 ? u.minf : (tf[3] >> 21) & 3, mip = u.mipf >= 0 ? u.mipf : (tf[3] >> 23) & 3;
     uint32_t border = tf[5] & 3;
@@ -3337,7 +3396,14 @@ static ID3D11SamplerState* get_sampler(const uint32_t* tf, const TexUse& u) {
     if (!(tf[5] >> 12)) minL = maxL = 0;
     else { if (maxL < minL) maxL = minL; if (maxL && !(tf[1] >> 12)) minL = std::max(minL, 1u); }
     if (mip == 2) maxL = minL;                                               // base map: never leave the top level
+    if (surfMips > 1 && min == 1) { minL = 0; maxL = surfMips - 1; mip = 1; }  // a resolved surface's render-scale chain (surface_mips)
+    else if (surfMips > 1 && min == 0) {                                     // point taps: the nearest level, so a pass that shrinks the surface reads the
+        static const bool kNoPointMips = getenv("ASURA_NOSURFMIPPOINT") != nullptr;   // 2x2 average of each 1x texel (level 1 at 2x), as the console's single texel
+        if (!kNoPointMips) { minL = 0; maxL = surfMips - 1; mip = 0; }
+    }
     int lodBias32 = sext((tf[4] >> 12) & 0x3FF, 10);                         // 5 fractional bits
+    static const int kLodAdd = getenv("ASURA_LODBIAS") ? (int)(atof(getenv("ASURA_LODBIAS")) * 32) : 0;   // experiment: added to every texture's LOD bias
+    lodBias32 += kLodAdd;
     // Anisotropy as the game asks for it: 1 = off, 2 = 2:1 ... 5 = 16:1. BCR2_ANISO=n replaces any request above off (0 ignores them all).
     static const int kAnisoForce = getenv("ASURA_ANISO") ? atoi(getenv("ASURA_ANISO")) : -1;
     uint32_t anisoField = (tf[3] >> 25) & 7, aniso = (anisoField >= 2 && anisoField <= 5) ? (1u << (anisoField - 1)) : 1;
@@ -3359,6 +3425,13 @@ static ID3D11SamplerState* get_sampler(const uint32_t* tf, const TexUse& u) {
             else if (tfm == 2) { mip = 1; aniso = 1; }
             else { mip = 1; aniso = 2u << (tfm - 3); }
         }
+    }
+    {   // ASURA_FILTERLOG=1: each filter combination sampled, with a texture size, once each (point-sampled pictures look blocky at a higher scale)
+        static const bool kFl = getenv("ASURA_FILTERLOG") != nullptr;
+        static std::set<uint64_t> seenF;
+        const uint32_t tw = (tf[2] & 0x1FFF) + 1, th = ((tf[2] >> 13) & 0x1FFF) + 1, tfmt = tf[1] & 63;
+        if (kFl && tw >= 64 && seenF.insert((uint64_t)(tf[1] & 0xFFFFF000u) << 32 | (uint64_t)(lodBias32 & 0x3FF) << 12 | mag | min << 2 | mip << 4 | (uint64_t)(surfMips > 0) << 6 | (uint64_t)minL << 8).second)
+            fprintf(stderr, "[filter] f=%llu mag=%u min=%u mip=%u L=%u-%u bias=%d aniso=%u fmt=%u %ux%u base=%08X shader(%d %d %d) surf=%u\n", (unsigned long long)g_frame, mag, min, mip, minL, maxL, lodBias32, aniso, tfmt, tw, th, tf[1] & 0xFFFFF000u, u.magf, u.minf, u.mipf, surfMips);
     }
     uint32_t in[11] = { cx, cy, cz, mag, min, mip, border, minL, maxL, (uint32_t)lodBias32, aniso };
     uint64_t k = fnv64(in, sizeof(in));
@@ -4775,6 +4848,11 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
             }
             bool wantsRaw = sf->rawSrv && fmt != 22 && fmt != 23;           // depth read as bytes, not as a depth format
             srvs[u.slot] = wantsRaw ? sf->rawSrv.Get() : sf->srv.Get();
+            if (sf->mips > 1 && !wantsRaw) {                                // the render-scale chain (surface_mips): rebuilt after a write, and usable by a filtered read
+                static const int kSurfMipDbg = getenv("ASURA_SURFMIPDBG") ? atoi(getenv("ASURA_SURFMIPDBG")) : 0;   // 1: no regeneration, 2: no sampler change
+                if (sf->mipsDirty && kSurfMipDbg != 1) { g_ctx->GenerateMips(sf->srv.Get()); sf->mipsDirty = false; }
+                if (kSurfMipDbg != 2) samps[u.slot] = get_sampler(tf, u, sf->mips);
+            }
             switch (sf->fmt) {                                              // 16-bit decode in texfix follows what the surface holds
               case DXGI_FORMAT_R16_UNORM: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16B16A16_UNORM: cb.tfi[u.slot * 4 + 3] = 1.0f; break;
               case DXGI_FORMAT_R16_SNORM: case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R16G16B16A16_SNORM: cb.tfi[u.slot * 4 + 3] = 2.0f; break;
@@ -5632,6 +5710,7 @@ static void do_resolve() {
                 blit(src->srv.Get(), g_psBlitRaw.Get(), sf->rawRtv.Get(), sf->w * rs, sf->h * rs, dx0 * rs, dy0 * rs, std::min(dx1, (int)sf->w) * rs, std::min(dy1, (int)sf->h) * rs, srcX, srcY, false, 1, 1, src->stencilSrv.Get());
             sf->guestHash = guest_sample_hash(sf->base, sf->end - sf->base);
             sf->swapped = destSwap && !isDepth;
+            if (sf->mips > 1) sf->mipsDirty = true;
             {   // ASURA_DUMPRESOLVE=<hex base>: in the traced frame, write that surface after each resolve into it (a shadow map reused within the frame)
                 static const char* kDr = getenv("ASURA_DUMPRESOLVE");
                 static int seq = 0;
@@ -6123,9 +6202,10 @@ static void dump_surfaces(uint32_t only, int seq) {                          // 
         Surface* s = ent.first;
         ID3D11Texture2D* from = ent.second ? s->rawTex.Get() : s->tex.Get();
         D3D11_TEXTURE2D_DESC d; from->GetDesc(&d);
-        d.BindFlags = 0; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        const UINT srcMips = d.MipLevels;                                    // top level only (render-scale surfaces carry a mip chain)
+        d.BindFlags = 0; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MipLevels = 1; d.MiscFlags = 0;
         ComPtr<ID3D11Texture2D> st; if (FAILED(g_dev->CreateTexture2D(&d, nullptr, &st))) continue;
-        g_ctx->CopyResource(st.Get(), from);
+        if (srcMips > 1) g_ctx->CopySubresourceRegion(st.Get(), 0, 0, 0, 0, from, 0, nullptr); else g_ctx->CopyResource(st.Get(), from);
         D3D11_MAPPED_SUBRESOURCE ms; if (FAILED(g_ctx->Map(st.Get(), 0, D3D11_MAP_READ, 0, &ms))) continue;
         std::string p = std::string(dir) + S("\\surf_%08X_f%d%s_n%llu%s.bmp", s->base, (int)s->fmt, ent.second ? "_raw" : "", (unsigned long long)g_frame, seq >= 0 ? S("_r%d", seq).c_str() : "");
         if (FILE* f = fopen(p.c_str(), "wb")) {

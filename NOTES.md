@@ -875,3 +875,27 @@ Debug switches added for this (all off unless set; `ASURA_SURFLOG=<from>-<to>` f
 `ASURA_FORCECONST=<reg>=<float>` pins a constant component; `ASURA_FINDPAT=<hex>` searches guest memory; `ASURA_UEFIND=<class>` lists
 UE3 objects of a class with their float/int/bool properties (`ASURA_UEFINDSET=<prop>=<float>`, `ASURA_UEFINDSETBOOL=<prop>` to change them);
 `ASURA_SHOTRINGAT=+N` (N frames after the `ASURA_SHOTAFTERFILE` file); `ASURA_SURFOFFLOG`.
+
+### Texture change checks, render-scale surface mips, image-quality findings (2026-12-01)
+
+Performance: every bound texture was re-hashed almost fully each frame to spot guest writes (up to 38 ms in texture-heavy scenes).
+Textures over 32 KB now get a sparse hash (8 bytes in every 512) each frame and a full hash once every 64 frames, staggered by address.
+Episode 1 replay: late frames 422 -> 133, texture phase 3.16 -> 1.69 ms a frame. `ASURA_FULLTEXHASH=1` restores the full check.
+
+Surface mips: at render scale > 1 the game's downsample passes (bloom, glare, motion/depth blur) tap a 2x surface at 1x offsets and
+skip pixels. Resolved colour surfaces at scale > 1 carry 1 + log2(scale) mips, regenerated after a resolve when sampled; linear reads
+may use them (trilinear), point reads take the nearest level, so a pass that shrinks the surface reads the 2x2 average of each 1x texel.
+Small effect on what the user reported. `ASURA_NOSURFMIPS=1` off, `ASURA_NOSURFMIPPOINT=1` linear only, `ASURA_SURFMIPDBG=1/2`.
+
+What the "noisy distant detail" is (Xenia shows the same): the final composite (ps 0C21C8EC72734488 in episode 1) blends each pixel
+between the full-res scene and a half-res blurred copy (B130000, built by ps 7659953C7D36BEC5 from depth bands and a velocity buffer,
+then blurred again by FD7D1B6E); distant areas lean on the copy, whose few taps turn thin bright lines into vertical dashes.
+`ASURA_PSREPLACE=<ps hash>|<text>|<replacement>[^...]` edits a translated shader; replacing `s1=r3.xxzy, s2=r2.wwww` with
+`s2=(1.0).xxxx` in that composite shows the full-res scene only (sharp wall). The bigger issue on the user's machine: resscale 2 with a
+1440p output is no supersampling at all and FXAA can't stop thin lines and lights shimmering (episode 22 opening;
+replays\ep22_open.txt, out of git, plays the menu path from the completed save). resscale 4 held 60 fps in that pan, ~33 fps after.
+MSAA is being added (MSAA_PLAN.md).
+
+Also: `ASURA_FILTERLOG=1` logs each texture's filter, LOD range and bias ([filter]; large positive biases are UE3 fading in newly
+streamed mips over 1-4 s, always ending at 0); `ASURA_MIPLOG=1`; `ASURA_LODBIAS=<f>` adds to every sampler's bias; surface dumps
+(`ASURA_DUMPFRAME`) copy the top level of mip-mapped surfaces (they failed silently before).
