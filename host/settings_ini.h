@@ -1,7 +1,7 @@
 // asura.ini: the settings shared by the in-game Options overlay (options.cpp) and the launcher (launcher.cpp), so the two always read and
 // write the same keys. Header-only, so asura_launcher.exe builds without the recompiled game code.
 // Keys (see save() for the comments written into the file):
-//   resscale, outres, fps, pulldown, vsync, gamma, aa, texfilter, buttons, showfps, skipintro, invincible, qteskip  (as in options.cpp)
+//   resscale, outres, fps, pulldown, vsync, gamma, aa, msaa, texfilter, buttons, showfps, skipintro, invincible, qteskip  (as in options.cpp)
 //   language = auto | english | japanese | french | german | italian | spanish
 //     The language the console reports to the game (XGetLanguage, ExGetXConfigSetting 3/9). The World release holds all six: English and
 //     Japanese with their own voices, French / German / Italian / Spanish as text and subtitles over the English voices. A language whose
@@ -18,7 +18,7 @@
 namespace asura_ini {
 
 struct Settings {
-    int resscale = 0, vsync = 0, gamma = 100, showfps = 0, fps = 30, pulldown = 0, invincible = 0, qteskip = 0, aa = 0, texfilter = 0, buttons = 0, outres = 0, skipintro = 0;
+    int resscale = 0, vsync = 0, gamma = 100, showfps = 0, fps = 30, pulldown = 0, invincible = 0, qteskip = 0, aa = 0, msaa = 0, texfilter = 0, buttons = 0, outres = 0, skipintro = 0;
     std::string language = "auto";
 };
 
@@ -80,6 +80,7 @@ inline void load(const std::string& root, Settings& s) {
         else if (sscanf(line, " invincible = %d", &v) == 1) s.invincible = v ? 1 : 0;
         else if (sscanf(line, " qteskip = %d", &v) == 1) s.qteskip = v ? 1 : 0;
         else if (sscanf(line, " aa = %d", &v) == 1) s.aa = std::clamp(v, 0, 2);
+        else if (sscanf(line, " msaa = %d", &v) == 1) s.msaa = v >= 8 ? 8 : v >= 4 ? 4 : v >= 2 ? 2 : 0;
         else if (sscanf(line, " texfilter = %d", &v) == 1) s.texfilter = std::clamp(v, 0, 6);
         else if (sscanf(line, " buttons = %d", &v) == 1) s.buttons = (v == 2 || v == 3) ? v : 0;
         else if (sscanf(line, " skipintro = %d", &v) == 1) s.skipintro = v ? 1 : 0;
@@ -115,6 +116,8 @@ inline bool save(const std::string& root, const Settings& s) {
     fprintf(f, "qteskip = %d\n", s.qteskip);
     fprintf(f, "; aa: anti-aliasing, 0 = off, 1 = FXAA, 2 = FXAA high\n");
     fprintf(f, "aa = %d\n", s.aa);
+    fprintf(f, "; msaa: multisample anti-aliasing of 3D edges, 0 = off, 2, 4 or 8 samples (applies after a restart)\n");
+    fprintf(f, "msaa = %d\n", s.msaa);
     fprintf(f, "; texfilter: 0 = as the game sets it, 1 = bilinear, 2 = trilinear, 3-6 = anisotropic 2x, 4x, 8x, 16x\n");
     fprintf(f, "texfilter = %d\n", s.texfilter);
     fprintf(f, "; buttons: button prompts, 0 = Xbox (as the game draws them), 2 = PlayStation, 3 = Switch\n");

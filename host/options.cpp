@@ -8,6 +8,7 @@
 //   gamma    = 50..150 (percent, 100 = as the game made it; lower is darker, for bright displays). Applies at once (present pass).
 //   showfps  = 0 or 1: frames per second and frame time in the top-left corner (ASURA_SHOWFPS=1 by hand).
 //   aa        = 0 off, 1 FXAA, 2 FXAA high (a wider edge search), in the final pass (ASURA_AA by hand). Applies at once.
+//   msaa      = 0 off, 2, 4 or 8 samples: 3D draws go to multisampled twins of the EDRAM targets (xenos.cpp ms_*; ASURA_MSAA by hand). Restart.
 //   buttons   = 0 Xbox (the game's own icons), 2 PlayStation, 3 Switch: button prompts from assets\prompts\<set>\ (tools\make_prompts.ps1),
 //               matched by texture hash (xenos.cpp mods_texture); applies to textures loaded after the change, so from the next episode on.
 //   texfilter = 0 as the game sets each texture, 1 bilinear, 2 trilinear, 3-6 anisotropic 2x 4x 8x 16x, for the textures the game
@@ -55,6 +56,7 @@ bool story_qteskip();
 namespace {
 using asura_ini::Settings;
 Settings g_saved;                                 // what asura.ini holds
+bool g_envMsaa = false; int g_runMsaa = 0;                // MSAA samples this process started with (0 off)
 bool g_envRes = false, g_envVsync = false, g_envFps = false, g_envVblank = false, g_envVrr = false, g_envPulldown = false;   // the variable came from the ini (a restart drops it), not from the user
 int g_runFps = 30, g_runPulldown = 0, g_runVrr = 0;            // the frame rate (and 24 fps display) this process started with
 void load(Settings& s) { asura_ini::load(bcr2_data_root(), s); }
@@ -66,7 +68,7 @@ std::mutex g_lock;                                // menu state below, between t
 Settings g_cur;                                   // what the menu shows
 int g_row = 0;
 uint64_t g_version = 1;                           // bumped when the picture changes
-enum Row { kRes, kOut, kRate, kVsync, kGamma, kAA, kTex, kButtons, kFps, kSplash, kStory, kInvincible, kQteSkip, kRestart, kClose, kRows };
+enum Row { kRes, kOut, kRate, kVsync, kGamma, kAA, kMsaa, kTex, kButtons, kFps, kSplash, kStory, kInvincible, kQteSkip, kRestart, kClose, kRows };
 std::atomic<bool> g_showFps{false};
 
 int auto_scale() {                                // the smallest multiple of 1280x720 covering the output (the chosen output resolution, or the display)
@@ -83,7 +85,7 @@ std::wstring res_text(int s) {
 bool restart_needed() {
     const int want = g_cur.resscale == 0 ? auto_scale() : g_cur.resscale;
     const int wantVrr = g_cur.fps == 24 ? !g_cur.pulldown : g_cur.vsync == 2;
-    return want != gpu_render_scale() || g_cur.fps != g_runFps || (g_cur.fps == 24 && g_cur.pulldown != g_runPulldown) || wantVrr != g_runVrr;
+    return want != gpu_render_scale() || g_cur.msaa != g_runMsaa || g_cur.fps != g_runFps || (g_cur.fps == 24 && g_cur.pulldown != g_runPulldown) || wantVrr != g_runVrr;
 }
 // The Vsync row holds the 24 fps modes too: 0 Off, 1 On, 2 24 fps for FreeSync / G-Sync displays, 3 24 fps with 2:3 pulldown.
 // The 24 fps choices set fps = 24 (and pulldown); Frame Rate then shows 24 and can't be changed until Vsync is set back to Off or On.
@@ -94,6 +96,7 @@ bool row_enabled(int r) { return (r != kRestart || restart_needed()) && (r != kR
 void restart() {
     // Variables the ini put in the environment would pin the old values in the new process: drop them so it reads the ini again.
     if (g_envRes) _putenv_s("ASURA_RESSCALE", "");
+    if (g_envMsaa) _putenv_s("ASURA_MSAA", "");
     if (g_envVsync) _putenv_s("ASURA_VSYNC", "");
     if (g_envFps) _putenv_s("ASURA_FPS", "");
     if (g_envVrr) _putenv_s("ASURA_VRR", "");
@@ -123,6 +126,7 @@ void change(int dir) {
     }
     else if (g_row == kGamma) { g_cur.gamma = std::clamp(g_cur.gamma + dir * 5, 50, 150); gpu_set_gamma(g_cur.gamma); }
     else if (g_row == kAA) { g_cur.aa = (g_cur.aa + dir + 3) % 3; gpu_set_aa(g_cur.aa); }
+    else if (g_row == kMsaa) { static const int order[4] = { 0, 2, 4, 8 }; int i = 0; while (i < 3 && order[i] != g_cur.msaa) i++; g_cur.msaa = order[(i + dir + 4) % 4]; }
     else if (g_row == kTex) { g_cur.texfilter = (g_cur.texfilter + dir + 7) % 7; gpu_set_texfilter(g_cur.texfilter); }
     else if (g_row == kButtons) { static const int order[3] = { 0, 2, 3 }; int i = g_cur.buttons == 2 ? 1 : g_cur.buttons == 3 ? 2 : 0; g_cur.buttons = order[(i + dir + 3) % 3]; gpu_set_button_set(g_cur.buttons); }
     else if (g_row == kFps) { g_cur.showfps ^= 1; g_showFps = g_cur.showfps != 0; }
@@ -178,6 +182,9 @@ void settings_apply_to_env() {
     g_cur = g_saved;
     char v[16];
     if (!getenv("ASURA_RESSCALE") && g_saved.resscale > 0) { snprintf(v, sizeof v, "%d", g_saved.resscale); _putenv_s("ASURA_RESSCALE", v); g_envRes = true; }
+    if (!getenv("ASURA_MSAA") && g_saved.msaa > 0) { snprintf(v, sizeof v, "%d", g_saved.msaa); _putenv_s("ASURA_MSAA", v); g_envMsaa = true; }
+    if (const char* e = getenv("ASURA_MSAA")) { const int n = atoi(e); g_runMsaa = n >= 8 ? 8 : n >= 4 ? 4 : n >= 2 ? 2 : 0; }
+    g_cur.msaa = g_saved.msaa = g_runMsaa;                                  // the menu shows the samples in use, however they were set
     if (!getenv("ASURA_SKIPINTRO") && g_saved.skipintro) _putenv_s("ASURA_SKIPINTRO", "1");
     if (getenv("ASURA_SKIPINTRO")) g_cur.skipintro = g_saved.skipintro = 1;
     // --dumptextures on the command line: every texture the game loads is written once to mods\dump (as ASURA_MODDUMP=1), to make
@@ -310,6 +317,7 @@ bool options_picture(int w, int h, std::vector<uint8_t>& rgba, uint64_t& version
         { L"Vsync", std::wstring(L"◀  ") + (vsync_choice() == 0 ? L"Off" : vsync_choice() == 1 ? L"On" : vsync_choice() == 2 ? L"On (FreeSync / G-Sync)" : vsync_choice() == 3 ? L"24 fps (FreeSync / G-Sync recommended)" : L"24 fps (2:3 pulldown)") + L"  ▶", true },
         { L"Gamma", L"◀  " + std::to_wstring(g_cur.gamma) + L"%  ▶", true },
         { L"Anti-aliasing", std::wstring(L"◀  ") + (g_cur.aa == 0 ? L"Off" : g_cur.aa == 1 ? L"FXAA" : L"FXAA (high)") + L"  ▶", true },
+        { L"Multisampling (MSAA)", L"◀  " + (g_cur.msaa ? std::to_wstring(g_cur.msaa) + L"x" : std::wstring(L"Off")) + L"  ▶", true },
         { L"Texture Filtering", L"◀  " + std::wstring(g_cur.texfilter == 0 ? L"As the game sets it" : g_cur.texfilter == 1 ? L"Bilinear" : g_cur.texfilter == 2 ? L"Trilinear"
                                  : L"Anisotropic " + std::to_wstring(1 << (g_cur.texfilter - 2)) + L"x") + L"  ▶", true },
         { L"Button Labels", std::wstring(L"◀  ") + (g_cur.buttons == 2 ? L"PlayStation" : g_cur.buttons == 3 ? L"Switch" : L"Xbox") + L"  ▶", true },
@@ -318,7 +326,8 @@ bool options_picture(int w, int h, std::vector<uint8_t>& rgba, uint64_t& version
         { L"Story Mode", std::wstring(L"◀  ") + (g_cur.invincible && g_cur.qteskip ? L"On" : g_cur.invincible || g_cur.qteskip ? L"Custom" : L"Off") + L"  ▶", true },
         { L"    Invincibility", std::wstring(L"◀  ") + (g_cur.invincible ? L"On" : L"Off") + L"  ▶", true },
         { L"    Automatic QTEs", std::wstring(L"◀  ") + (g_cur.qteskip ? L"On" : L"Off") + L"  ▶", true },
-        { L"Restart to apply", restart_needed() ? L"now " + res_text(gpu_render_scale()) + L", " + std::to_wstring(g_runFps) + L" fps" + (g_runFps == 24 ? (g_runPulldown ? L" pulldown" : L" VRR") : L"") : L"", restart_needed() },
+        { L"Restart to apply", restart_needed() ? L"now " + res_text(gpu_render_scale()) + L", " + std::to_wstring(g_runFps) + L" fps" + (g_runFps == 24 ? (g_runPulldown ? L" pulldown" : L" VRR") : L"")
+                                                  + (g_runMsaa ? L", MSAA " + std::to_wstring(g_runMsaa) + L"x" : L"") : L"", restart_needed() },
         { L"Close", L"", true },
     };
     (void)cur;
@@ -333,7 +342,9 @@ bool options_picture(int w, int h, std::vector<uint8_t>& rgba, uint64_t& version
         text(fRow, c, pad, y, w / 2, unit, lines[i].label, DT_LEFT);
         text(fRow, lines[i].enabled ? c : RGB(110, 110, 110), w / 2 - pad, y, w / 2, unit, lines[i].value, DT_RIGHT);
     }
-    std::wstring note = g_row == kSplash ? L"Takes effect the next time the game starts." : g_row == kOut ? L"Fullscreen only (Alt+Enter); a window shows the game at its own size." : g_row == kButtons ? L"Button labels change from the next episode or menu screen that loads." : restart_needed() ? L"Internal resolution and frame rate change when the game restarts." : L"Settings are saved to asura.ini.";
+    std::wstring note = g_row == kSplash ? L"Takes effect the next time the game starts." : g_row == kOut ? L"Fullscreen only (Alt+Enter); a window shows the game at its own size." : g_row == kButtons ? L"Button labels change from the next episode or menu screen that loads."
+                       : g_row == kMsaa ? L"Smooths the edges of 3D geometry (not lights or texture detail). Applies after a restart."
+                       : restart_needed() ? L"Internal resolution, frame rate and MSAA change when the game restarts." : L"Settings are saved to asura.ini.";
     if (g_cur.fps == 24 && (g_row == kVsync || !g_cur.pulldown))
         note = g_cur.pulldown ? L"24 fps shown 3:2 on a 60 Hz display, as DVD players do: no tearing, slight film judder."
                               : L"Warning: 24 fps needs a G-Sync or FreeSync display. Without one the picture will tear.";

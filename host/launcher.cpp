@@ -41,7 +41,7 @@ bool game_ready() {
 }
 
 enum Id {
-    idLanguage = 100, idRes, idOut, idRate, idVsync, idGamma, idAA, idTex, idButtons,
+    idLanguage = 100, idRes, idOut, idRate, idVsync, idGamma, idAA, idMsaa, idTex, idButtons,
     idShowFps, idSkip, idInvincible, idQte, idLog, idPlay = 1, idClose = 2, idSetup = 300, idFolder,
 };
 
@@ -149,6 +149,7 @@ void show_settings() {
         fill(g.combo[idGamma - idLanguage], items, (std::clamp(s.gamma, 50, 150) - 50) / 5);
     }
     fill(g.combo[idAA - idLanguage], { L"Off", L"FXAA", L"FXAA (high)" }, s.aa);
+    fill(g.combo[idMsaa - idLanguage], { L"Off", L"2x", L"4x", L"8x" }, s.msaa >= 8 ? 3 : s.msaa >= 4 ? 2 : s.msaa >= 2 ? 1 : 0);
     fill(g.combo[idTex - idLanguage], { L"As the game sets it", L"Bilinear", L"Trilinear", L"Anisotropic 2x", L"Anisotropic 4x", L"Anisotropic 8x", L"Anisotropic 16x" }, s.texfilter);
     fill(g.combo[idButtons - idLanguage], { L"Xbox", L"PlayStation", L"Switch" }, s.buttons == 2 ? 1 : s.buttons == 3 ? 2 : 0);
     set_check(idShowFps, s.showfps); set_check(idSkip, s.skipintro); set_check(idInvincible, s.invincible); set_check(idQte, s.qteskip);
@@ -173,6 +174,7 @@ void read_controls() {
     s.vsync = std::clamp(sel(idVsync), 0, 2);
     s.gamma = 50 + 5 * std::max(0, sel(idGamma));
     s.aa = std::clamp(sel(idAA), 0, 2);
+    { static const int order[4] = { 0, 2, 4, 8 }; s.msaa = order[std::clamp(sel(idMsaa), 0, 3)]; }
     s.texfilter = std::clamp(sel(idTex), 0, 6);
     s.buttons = sel(idButtons) == 1 ? 2 : sel(idButtons) == 2 ? 3 : 0;
     s.showfps = checked(idShowFps); s.skipintro = checked(idSkip); s.invincible = checked(idInvincible); s.qteskip = checked(idQte);
@@ -216,7 +218,8 @@ struct Row { int labelId; const wchar_t* label; int ctl; bool isCheck; };
 const Row kLeft[] = {
     { 0, L"Display", 0, false },
     { 1, L"Internal resolution", idRes, false }, { 1, L"Output resolution (fullscreen)", idOut, false }, { 1, L"Frame rate", idRate, false },
-    { 1, L"Vsync", idVsync, false }, { 1, L"Gamma", idGamma, false }, { 1, L"Anti-aliasing", idAA, false }, { 1, L"Texture filtering", idTex, false },
+    { 1, L"Vsync", idVsync, false }, { 1, L"Gamma", idGamma, false }, { 1, L"Anti-aliasing", idAA, false }, { 1, L"Multisampling (MSAA)", idMsaa, false },
+    { 1, L"Texture filtering", idTex, false },
 };
 const Row kRight[] = {
     { 0, L"Game", 0, false },
@@ -278,7 +281,7 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             }
         };
         build(kLeft, std::size(kLeft)); build(kRight, std::size(kRight));
-        g.hint = child(L"STATIC", L"Internal resolution, frame rate and language take effect when the game starts.", SS_LEFT | SS_NOPREFIX, -1);
+        g.hint = child(L"STATIC", L"Internal resolution, frame rate, MSAA and language take effect when the game starts.", SS_LEFT | SS_NOPREFIX, -1);
         g.check[idLog - idLanguage] = child(L"BUTTON", L"Record a log (logs folder), for reporting a problem", WS_TABSTOP | BS_AUTOCHECKBOX, idLog);
         g.setup = child(L"BUTTON", L"Set up game files...", WS_TABSTOP | BS_PUSHBUTTON, idSetup);
         g.folder = child(L"BUTTON", L"Open folder", WS_TABSTOP | BS_PUSHBUTTON, idFolder);

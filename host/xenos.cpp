@@ -2259,8 +2259,23 @@ struct Rt {
     ComPtr<ID3D11ShaderResourceView> srv, stencilSrv;
     uint32_t w = 0, h = 0; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
     uint64_t seq = 0;                                                       // write order, for colour/depth EDRAM aliasing
+    // MSAA (ms_* below): a multisampled twin that 3D draws go to. The single-sample texture above stays what everything else reads.
+    ComPtr<ID3D11Texture2D> msTex;
+    ComPtr<ID3D11RenderTargetView> msRtv;
+    ComPtr<ID3D11DepthStencilView> msDsv;
+    ComPtr<ID3D11ShaderResourceView> msSrv, msStencilSrv;
+    int ms = 0;                                                             // 0: single-sample newer (or no twin), 1: both the same, 2: twin newer
+    bool isDepth = false, msFailed = false;
 };
 static std::unordered_map<uint64_t, Rt*> g_rts;
+// MSAA samples per pixel for 3D draws (1 = off): ASURA_MSAA, or the msaa setting (options.cpp passes it the same way)
+static uint32_t msaa_samples() {
+    static const uint32_t k = [] { const char* e = getenv("ASURA_MSAA"); const int n = e ? atoi(e) : 0; return (uint32_t)(n >= 8 ? 8 : n >= 4 ? 4 : n >= 2 ? 2 : 1); }();
+    return k;
+}
+// Guest rows a twin covers: the frame's 720, not the 10 MB of EDRAM the host targets are sized for (at scale 2 and 4x a 2048-row
+// 16-bit float twin would be 335 MB). A draw reaching below this row goes to the single-sample target instead.
+static const uint32_t kMsRows = 720;
 static uint64_t g_rtSeq = 0;
 
 static DXGI_FORMAT rt_dxgi(uint32_t f) {
@@ -2309,7 +2324,7 @@ static Rt* get_depth_rt(uint32_t base, uint32_t pitch) {
     // ASURA_DEPTH32=1 (experiment): 32-bit float depth instead of 24-bit unorm. The scene's depth is the console's 24-bit float (D24FS8), and with
     // reversed depth distant geometry sits near 0, where unorm keeps far less precision than the console.
     static const bool k32 = getenv("ASURA_DEPTH32") != nullptr;
-    Rt* r = new Rt(); rt_size(pitch, r->w, r->h); r->fmt = k32 ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS;
+    Rt* r = new Rt(); rt_size(pitch, r->w, r->h); r->fmt = k32 ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS; r->isDepth = true;
     D3D11_TEXTURE2D_DESC d{}; d.Width = r->w * g_resScale; d.Height = std::min(r->h * g_resScale, 16384u); d.MipLevels = 1; d.ArraySize = 1; d.Format = r->fmt; d.SampleDesc.Count = 1;
     d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
     g_dev->CreateTexture2D(&d, nullptr, &r->tex);
@@ -4176,6 +4191,139 @@ static void gpuprof_frame() {                                               // a
     gpuprof_mark("(frame start)");
 }
 
+// ---- MSAA twins ----
+// 3D draws (a colour target with depth, or depth into a target that already has a twin) go to a multisampled twin of the target.
+// The single-sample target stays what resolves, EDRAM aliasing and clears work on: ms_resolve averages the samples into it before
+// anything reads it, and ms_ready copies it into the twin when something else wrote it since. Depth takes sample 0, and stencil is
+// carried a bit at a time (D3D11 can't write stencil from a shader).
+static uint32_t ms_rows(const Rt* r) { return std::min(r->h, kMsRows) * g_resScale; }
+static bool ms_create(Rt* r) {
+    if (r->msTex) return true;
+    if (r->msFailed || msaa_samples() < 2) return false;
+    r->msFailed = true;
+    const uint32_t n = msaa_samples();
+    const DXGI_FORMAT view = r->isDepth ? (r->fmt == DXGI_FORMAT_R32G8X24_TYPELESS ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : DXGI_FORMAT_D24_UNORM_S8_UINT) : r->fmt;
+    UINT q = 0;
+    if (FAILED(g_dev->CheckMultisampleQualityLevels(view, n, &q)) || q == 0) { logf_once(S("msfmt%u", (unsigned)view).c_str(), "MSAA: format %u can't take %u samples", (unsigned)view, n); return false; }
+    D3D11_TEXTURE2D_DESC d{}; d.Width = r->w * g_resScale; d.Height = ms_rows(r); d.MipLevels = 1; d.ArraySize = 1; d.Format = r->fmt;
+    d.SampleDesc.Count = n; d.Usage = D3D11_USAGE_DEFAULT;
+    d.BindFlags = (r->isDepth ? D3D11_BIND_DEPTH_STENCIL : D3D11_BIND_RENDER_TARGET) | D3D11_BIND_SHADER_RESOURCE;
+    if (FAILED(g_dev->CreateTexture2D(&d, nullptr, &r->msTex))) return false;
+    if (r->isDepth) {
+        const bool k32 = r->fmt == DXGI_FORMAT_R32G8X24_TYPELESS;
+        D3D11_DEPTH_STENCIL_VIEW_DESC dv{}; dv.Format = view; dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2DMS;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv{}; sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DMS;
+        sv.Format = k32 ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        D3D11_SHADER_RESOURCE_VIEW_DESC st = sv; st.Format = k32 ? DXGI_FORMAT_X32_TYPELESS_G8X24_UINT : DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+        if (FAILED(g_dev->CreateDepthStencilView(r->msTex.Get(), &dv, &r->msDsv)) || FAILED(g_dev->CreateShaderResourceView(r->msTex.Get(), &sv, &r->msSrv)) ||
+            FAILED(g_dev->CreateShaderResourceView(r->msTex.Get(), &st, &r->msStencilSrv))) { r->msTex.Reset(); return false; }
+    } else if (FAILED(g_dev->CreateRenderTargetView(r->msTex.Get(), nullptr, &r->msRtv)) || FAILED(g_dev->CreateShaderResourceView(r->msTex.Get(), nullptr, &r->msSrv))) {
+        r->msTex.Reset(); return false;
+    }
+    r->msFailed = false; r->ms = 0;
+    fprintf(stderr, "[gfx] MSAA %ux twin for %s target %ux%u (%u host rows)\n", n, r->isDepth ? "depth" : "colour", r->w, r->h, ms_rows(r));
+    return true;
+}
+// The passes: [0] colour resolve, [1] colour up, [2] depth resolve, [3] depth up, [4+b] stencil bit b resolve, [12+b] stencil bit b up
+static ID3D11PixelShader* ms_ps(int k) {
+    static ComPtr<ID3D11PixelShader> ps[20];
+    static bool tried[20];
+    if (!tried[k]) {
+        tried[k] = true;
+        std::string s;
+        if (k == 0) s = "Texture2DMS<float4> S : register(t0);\nfloat4 main(float4 p : SV_Position) : SV_Target0 { uint w, h, n; S.GetDimensions(w, h, n);\n"
+                        "  float4 c = 0; for (uint i = 0; i < n; i++) c += S.Load(int2(p.xy), i); return c / n; }\n";
+        else if (k == 1) s = "Texture2D<float4> S : register(t0);\nfloat4 main(float4 p : SV_Position) : SV_Target0 { return S.Load(int3(p.xy, 0)); }\n";
+        else if (k == 2) s = "Texture2DMS<float> S : register(t0);\nfloat main(float4 p : SV_Position) : SV_Depth { return S.Load(int2(p.xy), 0); }\n";
+        else if (k == 3) s = "Texture2D<float> S : register(t0);\nfloat main(float4 p : SV_Position) : SV_Depth { return S.Load(int3(p.xy, 0)); }\n";
+        else if (k < 12) s = S("Texture2DMS<uint2> S : register(t0);\nvoid main(float4 p : SV_Position) { if (((S.Load(int2(p.xy), 0).g >> %d) & 1) == 0) discard; }\n", k - 4);
+        else s = S("Texture2D<uint2> S : register(t0);\nvoid main(float4 p : SV_Position) { if (((S.Load(int3(p.xy, 0)).g >> %d) & 1) == 0) discard; }\n", k - 12);
+        if (auto b = compile_cached(s, "main", "ps_5_0")) g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &ps[k]);
+        if (!ps[k]) logf_once(S("msps%d", k).c_str(), "MSAA pass shader %d failed to compile", k);
+    }
+    return ps[k].Get();
+}
+// Depth-stencil states for the passes: depth written always with stencil cleared to 0 (bit < 0), or stencil bit `bit` set where drawn
+static ID3D11DepthStencilState* ms_ds(int bit) {
+    static ComPtr<ID3D11DepthStencilState> st[9];
+    auto& e = st[bit + 1];
+    if (!e) {
+        D3D11_DEPTH_STENCIL_DESC d{};
+        d.DepthEnable = bit < 0; d.DepthWriteMask = bit < 0 ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO; d.DepthFunc = D3D11_COMPARISON_ALWAYS;
+        d.StencilEnable = TRUE; d.StencilReadMask = 0xFF; d.StencilWriteMask = bit < 0 ? 0xFF : (UINT8)(1u << bit);
+        d.FrontFace = { D3D11_STENCIL_OP_REPLACE, D3D11_STENCIL_OP_REPLACE, D3D11_STENCIL_OP_REPLACE, D3D11_COMPARISON_ALWAYS };
+        d.BackFace = d.FrontFace;
+        g_dev->CreateDepthStencilState(&d, &e);
+    }
+    return e.Get();
+}
+static void ms_pass(ID3D11RenderTargetView* rtv, ID3D11DepthStencilView* dsv, ID3D11PixelShader* ps, ID3D11ShaderResourceView* src,
+                    ID3D11DepthStencilState* ds, UINT ref, uint32_t w, uint32_t h) {
+    if (!ps) return;
+    ID3D11ShaderResourceView* nul[32] = {};
+    g_ctx->PSSetShaderResources(0, 32, nul);
+    g_ctx->OMSetRenderTargets(rtv ? 1 : 0, rtv ? &rtv : nullptr, dsv);
+    invalidate_binds();
+    g_ctx->VSSetShader(g_vsBlit.Get(), nullptr, 0);
+    g_ctx->PSSetShader(ps, nullptr, 0);
+    g_ctx->GSSetShader(nullptr, nullptr, 0);
+    g_ctx->IASetInputLayout(nullptr);
+    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g_ctx->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+    g_ctx->OMSetDepthStencilState(ds ? ds : get_ds(0, 0, 0), ref);
+    g_ctx->RSSetState(get_rs(0, true, true, 0, 0));
+    D3D11_VIEWPORT vp{ 0, 0, (float)w, (float)h, 0, 1 };
+    g_ctx->RSSetViewports(1, &vp);
+    D3D11_RECT sc{ 0, 0, (LONG)w, (LONG)h };
+    g_ctx->RSSetScissorRects(1, &sc);
+    g_ctx->PSSetShaderResources(0, 1, &src);
+    g_ctx->Draw(3, 0);
+    g_ctx->PSSetShaderResources(0, 1, nul);
+    ID3D11RenderTargetView* none[1] = { nullptr };
+    g_ctx->OMSetRenderTargets(1, none, nullptr);
+}
+static void ms_copy_depth(ID3D11DepthStencilView* to, ID3D11ShaderResourceView* depth, ID3D11ShaderResourceView* stencil, bool fromMs, uint32_t w, uint32_t h) {
+    ms_pass(nullptr, to, ms_ps(fromMs ? 2 : 3), depth, ms_ds(-1), 0, w, h);          // depth, stencil cleared
+    for (int b = 0; b < 8; b++) ms_pass(nullptr, to, ms_ps((fromMs ? 4 : 12) + b), stencil, ms_ds(b), 0xFF, w, h);
+}
+// The single-sample target is about to be read (or partly written): bring the twin's newer samples back into it.
+static uint64_t g_msStat[5];                                               // draws: twin, wide single-sample, too tall; passes: resolve, fill
+static void ms_resolve(Rt* r) {
+    if (!r || r->ms != 2) return;
+    g_msStat[3]++;
+    if (kGpuProf) gpuprof_mark("msaa resolve");
+    const uint32_t w = r->w * g_resScale, h = ms_rows(r);
+    if (r->isDepth) ms_copy_depth(r->dsv.Get(), r->msSrv.Get(), r->msStencilSrv.Get(), true, w, h);
+    else ms_pass(r->rtv.Get(), nullptr, ms_ps(0), r->msSrv.Get(), nullptr, 0, w, h);
+    r->ms = 1;
+}
+// The twin is about to be drawn into: create it, and bring the single-sample target's newer contents into it. False: can't.
+static bool ms_ready(Rt* r) {
+    if (!ms_create(r)) return false;
+    if (r->ms == 0) {
+        g_msStat[4]++;
+        if (kGpuProf) gpuprof_mark("msaa fill");
+        const uint32_t w = r->w * g_resScale, h = ms_rows(r);
+        if (r->isDepth) ms_copy_depth(r->msDsv.Get(), r->srv.Get(), r->stencilSrv.Get(), false, w, h);
+        else ms_pass(r->msRtv.Get(), nullptr, ms_ps(1), r->srv.Get(), nullptr, 0, w, h);
+        r->ms = 1;
+    }
+    return true;
+}
+// Something other than a draw wrote the single-sample target whole: the twin is out of date.
+static void ms_stale(Rt* r) { if (r && r->msTex) r->ms = 0; }
+// Clears go to both, so a cleared target needs no copying either way. ms == 2 (twin newer) stays: the twin holds the frame's samples,
+// and the single-sample rows below the twin still get the clear.
+static void rt_clear_color(Rt* r, const float c[4], const D3D11_RECT* rects = nullptr, UINT n = 0) {
+    auto one = [&](ID3D11RenderTargetView* v) { if (rects) { if (g_ctx1) g_ctx1->ClearView(v, c, rects, n); } else g_ctx->ClearRenderTargetView(v, c); };
+    one(r->rtv.Get());
+    if (r->msTex && r->ms != 0) { one(r->msRtv.Get()); if (!rects) r->ms = 1; }
+}
+static void rt_clear_ds(Rt* r, UINT flags, float z, UINT8 s) {
+    g_ctx->ClearDepthStencilView(r->dsv.Get(), flags, z, s);
+    if (r->msTex && r->ms != 0) { g_ctx->ClearDepthStencilView(r->msDsv.Get(), flags, z, s); if (flags == (D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL)) r->ms = 1; }
+}
+
 static void do_resolve();
 static void sync_depth_alias(Rt* depth, uint32_t base, uint32_t pitch);
 static void sync_color_alias(Rt* r, uint32_t base, uint32_t fmt, uint32_t pitch);
@@ -4188,10 +4336,15 @@ static bool is_10bit_family(uint32_t f) { return f == 2 || f == 3 || f == 10 || 
 static bool is_7e3_float(uint32_t f) { return f == 3 || f == 12; }
 // Clear only these host rectangles of a depth target: a scissored draw whose depth comes from the viewport (MinDepth = MaxDepth = z),
 // stencil replaced with `stencil`. depthToo false: stencil only. The caller has made the target current (sync_depth_alias).
+static void depth_clear_rects_on(Rt* depth, ID3D11DepthStencilView* view, uint32_t hostH, const std::vector<D3D11_RECT>& rects, float z, UINT8 stencil, bool depthToo);
 static void depth_clear_rects(Rt* depth, const std::vector<D3D11_RECT>& rects, float z, UINT8 stencil, bool depthToo) {
+    depth_clear_rects_on(depth, depth->dsv.Get(), depth->h * g_resScale, rects, z, stencil, depthToo);
+    if (depth->msTex && depth->ms != 0) depth_clear_rects_on(depth, depth->msDsv.Get(), ms_rows(depth), rects, z, stencil, depthToo);   // the twin too (rt_clear_ds)
+}
+static void depth_clear_rects_on(Rt* depth, ID3D11DepthStencilView* view, uint32_t hostH, const std::vector<D3D11_RECT>& rects, float z, UINT8 stencil, bool depthToo) {
     ID3D11ShaderResourceView* nul[32] = {};
     g_ctx->PSSetShaderResources(0, 32, nul);
-    g_ctx->OMSetRenderTargets(0, nullptr, depth->dsv.Get());
+    g_ctx->OMSetRenderTargets(0, nullptr, view);
     invalidate_binds();
     g_ctx->VSSetShader(g_vsBlit.Get(), nullptr, 0);
     g_ctx->PSSetShader(nullptr, nullptr, 0);
@@ -4203,7 +4356,7 @@ static void depth_clear_rects(Rt* depth, const std::vector<D3D11_RECT>& rects, f
     const uint32_t dcClr = 1u | (depthToo ? (2u | 4u | (7u << 4)) : 0u) | (7u << 8) | (2u << 11) | (2u << 14) | (2u << 17);
     g_ctx->OMSetDepthStencilState(get_ds(dcClr, 0xFFFF00u, 0), stencil);
     g_ctx->RSSetState(get_rs(0, true, true, 0, 0));
-    D3D11_VIEWPORT vp{ 0, 0, (float)(depth->w * g_resScale), (float)(depth->h * g_resScale), z, z };
+    D3D11_VIEWPORT vp{ 0, 0, (float)(depth->w * g_resScale), (float)hostH, z, z };
     g_ctx->RSSetViewports(1, &vp);
     for (auto& q : rects) { g_ctx->RSSetScissorRects(1, &q); g_ctx->Draw(3, 0); }
     invalidate_binds();
@@ -4287,7 +4440,7 @@ static bool fast_clear(bool withColor, uint32_t numVerts) {
             for (auto& q : rects) { clr.left = std::min(clr.left, q.left); clr.top = std::min(clr.top, q.top); clr.right = std::max(clr.right, q.right); clr.bottom = std::max(clr.bottom, q.bottom); }
         }
     }
-    if (!partial) g_ctx->ClearDepthStencilView(depth->dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, z, (UINT8)stencil);
+    if (!partial) rt_clear_ds(depth, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, z, (UINT8)stencil);
     else { sync_depth_alias(depth, base, hostPitch); depth_clear_rects(depth, rects, z, (UINT8)stencil, true); }   // the rest of the target keeps its contents
     depth->seq = ++g_rtSeq;
     // Every colour target at this base and pitch shares those EDRAM bits, whatever its format. UE3 clears its 7e3 scene target
@@ -4307,8 +4460,7 @@ static bool fast_clear(bool withColor, uint32_t numVerts) {
             for (int i = 0; i < 3; i++) c[i] = is_7e3_float(f) ? from7e3(ch[i]) : ch[i] / 1023.0f;
             c[3] = (word >> 30) / 3.0f;
         } else continue;                                                    // 64-bit and other formats: only a zero word is known to be safe
-        if (partial) { if (g_ctx1) g_ctx1->ClearView(kv.second->rtv.Get(), c, rects.data(), (UINT)rects.size()); }
-        else g_ctx->ClearRenderTargetView(kv.second->rtv.Get(), c);
+        rt_clear_color(kv.second, c, partial ? rects.data() : nullptr, (UINT)rects.size());
         kv.second->seq = g_rtSeq - 1;
     }
     if (withColor) {
@@ -4328,8 +4480,7 @@ static bool fast_clear(bool withColor, uint32_t numVerts) {
             uint64_t key = ((uint64_t)(ci & 0xFFF) << 32) | ((uint64_t)((ci >> 16) & 0xF) << 16) | (hostPitch & 0xFFFF);
             if (i == 0 || g_rts.count(key)) {                               // later slots may hold stale registers: only touch known targets
                 Rt* r = get_color_rt(ci & 0xFFF, (ci >> 16) & 0xF, hostPitch);
-                if (partial) { if (g_ctx1) g_ctx1->ClearView(r->rtv.Get(), vc, rects.data(), (UINT)rects.size()); }
-                else g_ctx->ClearRenderTargetView(r->rtv.Get(), vc);
+                rt_clear_color(r, vc, partial ? rects.data() : nullptr, (UINT)rects.size());
                 r->seq = g_rtSeq - 1;
             }
         }
@@ -4430,7 +4581,7 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
             std::vector<D3D11_RECT> rects;
             const int got = (g_regs[R_FETCH] & 3) == 3 ? clear_rects(num, (surfS >> 16) & 3, (LONG)(d->w * g_resScale), (LONG)(d->h * g_resScale), rects) : 0;
             if (got == 2) { depth_clear_rects(d, rects, 0.0f, ref, false); d->seq = ++g_rtSeq; }
-            else if (got != 3) g_ctx->ClearDepthStencilView(d->dsv.Get(), D3D11_CLEAR_STENCIL, 1.0f, ref);
+            else if (got != 3) rt_clear_ds(d, D3D11_CLEAR_STENCIL, 1.0f, ref);
             static int nl = 0;
             if (nl++ < 4 || g_trace > 0) fprintf(stderr, "[gfx] stencil clear base=%X pitch=%u ref=%u%s\n", base, hostPitch, ref,
                                                  got == 2 ? S(" (part, %zu)", rects.size()).c_str() : got == 3 ? " (nothing)" : "");
@@ -4532,6 +4683,7 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
     if (pitch == 0 && !mx) { logf_once("pitch0", "draw with surface pitch 0 ignored"); return; }
     uint32_t mask = g_regs[R_COLOR_MASK];
     ID3D11RenderTargetView* rtvs[4] = {};
+    Rt* cols[4] = {}; Rt* dep = nullptr;                                    // for MSAA (ms_*)
     uint32_t rw = 0, rh = 0;
     if (mx) rw = rh = 1;                                                    // no targets; the points rasterise to nothing that is kept
     else if (!depthOnly) {
@@ -4545,7 +4697,7 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
             // which sent such draws into whatever surface the last resolve had bound. Bind each target once.
             bool dup = false;
             for (int k = 0; k < i; k++) if (rtvs[k] == r->rtv.Get()) dup = true;
-            if (!dup) rtvs[i] = r->rtv.Get();
+            if (!dup) { rtvs[i] = r->rtv.Get(); cols[i] = r; }
             rw = r->w; rh = r->h;
             r->seq = ++g_rtSeq;
         }
@@ -4557,9 +4709,40 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
         Rt* d = get_depth_rt(depthBase, pitch);
         sync_depth_alias(d, depthBase, pitch);
         if (dc & 4) d->seq = ++g_rtSeq;                                     // writes depth from here on
-        dsv = d->dsv.Get(); rw = d->w; rh = d->h;
+        dsv = d->dsv.Get(); rw = d->w; rh = d->h; dep = d;
     }
     if (!rw) return;                                                        // nothing would be written
+    {   // MSAA: 3D draws (colour with depth, or depth into a target that already has a twin) and draws onto a twin holding newer
+        // samples go to the multisampled twins, if the draw stays inside the rows a twin covers. Others go to the single-sample
+        // targets, which get the twins' samples first.
+        bool useMs = false;
+        if (msaa_samples() > 1 && !mx && pitch >= 960) {
+            int sx0, sy0, sx1, sy1; compute_scissor(sx0, sy0, sx1, sy1);
+            int hx, hy; host_tile_shift(hx, hy);
+            bool anyCol = false, colNewer = false;
+            for (Rt* c : cols) if (c) { anyCol = true; if (c->ms == 2) colNewer = true; }
+            if (sy1 + hy <= (int)kMsRows) useMs = anyCol ? (dep != nullptr || colNewer) : (dep && dep->msTex);
+            if (useMs) for (Rt* c : cols) if (c && !ms_ready(c)) useMs = false;
+            if (useMs && dep && !ms_ready(dep)) useMs = false;
+            g_msStat[useMs ? 0 : sy1 + hy <= (int)kMsRows ? 1 : 2]++;
+            static uint64_t lastF = 0;                                      // [msaa] every 600 frames
+            if (g_frame >= lastF + 600) {
+                if (lastF) fprintf(stderr, "[msaa] frame=%llu per frame: %.1f draws to twins, %.1f wide draws single-sample, %.1f too tall; %.1f resolves, %.1f fills\n",
+                                   (unsigned long long)g_frame, g_msStat[0] / 600.0, g_msStat[1] / 600.0, g_msStat[2] / 600.0, g_msStat[3] / 600.0, g_msStat[4] / 600.0);
+                memset(g_msStat, 0, sizeof(g_msStat)); lastF = g_frame;
+            }
+        }
+        const bool depWrites = dep && (dc & 5);                             // depth or stencil written
+        for (int i = 0; i < 4; i++) {
+            if (!cols[i]) continue;
+            if (useMs) { rtvs[i] = cols[i]->msRtv.Get(); cols[i]->ms = 2; }
+            else { ms_resolve(cols[i]); ms_stale(cols[i]); }
+        }
+        if (dep) {
+            if (useMs) { dsv = dep->msDsv.Get(); if (depWrites) dep->ms = 2; }
+            else { ms_resolve(dep); if (depWrites) ms_stale(dep); }
+        }
+    }
     if (memcmp(rtvs, g_curRtv, sizeof(rtvs)) || dsv != g_curDsv) {
         ID3D11ShaderResourceView* nul[32] = {};
         g_ctx->PSSetShaderResources(0, 32, nul);
@@ -5509,6 +5692,7 @@ static void sync_depth_alias(Rt* depth, uint32_t base, uint32_t pitch) {
         auto it = g_rts.find(key);
         if (it == g_rts.end() || it->second->seq <= depth->seq) continue;
         Rt* c = it->second;
+        ms_resolve(c);                                                      // read below; depth is rewritten whole (ms_stale)
         ID3D11ShaderResourceView* nul[32] = {};
         g_ctx->PSSetShaderResources(0, 32, nul);
         g_ctx->OMSetRenderTargets(0, nullptr, depth->dsv.Get());
@@ -5531,7 +5715,8 @@ static void sync_depth_alias(Rt* depth, uint32_t base, uint32_t pitch) {
         g_ctx->Draw(3, 0);
         g_ctx->PSSetShaderResources(0, 1, nul);
         depth->seq = ++g_rtSeq;
-        logf_once("alias", "colour target at EDRAM base %X carried into depth (aliasing)", base);
+        ms_stale(depth);
+        logf_once("alias","colour target at EDRAM base %X carried into depth (aliasing)", base);
     }
 }
 
@@ -5550,6 +5735,8 @@ static void sync_color_alias(Rt* r, uint32_t base, uint32_t fmt, uint32_t pitch)
         if (it != g_rts.end() && it->second->seq > r->seq && (!src || it->second->seq > src->seq)) { src = it->second; srcFmt = f; }
     }
     if (!src) return;
+    ms_resolve(src);                                                        // read below; r is rewritten whole (ms_stale)
+    ms_stale(r);
     if (is_7e3_float(fmt) == is_7e3_float(srcFmt)) {
         g_ctx->CopyResource(r->tex.Get(), src->tex.Get());
     } else {
@@ -5650,6 +5837,7 @@ static void do_resolve() {
 
     if (cmd != 3 && destBase != 0 && destPitch != 0) {
         Rt* src = isDepth ? depthRt : colorSrc;
+        ms_resolve(src);                                                    // the twin's samples, averaged (depth: sample 0)
         DXGI_FORMAT fmt = isDepth ? DXGI_FORMAT_R32_FLOAT : src->fmt;
         // 16-bit destinations: the resolve converts to the destination format and number type (RB_COPY_DEST_INFO 13-15:
         // 0 unorm, 1 snorm, 7 float) after scaling by 2^(exponent bias, bits 16-21). The game copies its 16_16_16_16 post
@@ -5754,8 +5942,7 @@ static void do_resolve() {
         uint32_t cv = g_regs[R_COLOR_CLEAR];
         float col[4] = { ((cv >> 16) & 255) / 255.0f, ((cv >> 8) & 255) / 255.0f, (cv & 255) / 255.0f, (cv >> 24) / 255.0f };
         D3D11_RECT r{ (x0 + hostX) * g_resScale, (y0 + hostY) * g_resScale, (x1 + hostX) * g_resScale, (y1 + hostY) * g_resScale };
-        if (g_ctx1) g_ctx1->ClearView(colorSrc->rtv.Get(), col, &r, 1);
-        else g_ctx->ClearRenderTargetView(colorSrc->rtv.Get(), col);
+        rt_clear_color(colorSrc, col, g_ctx1 ? &r : nullptr, 1);
     }
     if (depthClear && depthRt) {
         uint32_t dv = g_regs[R_DEPTH_CLEAR];
@@ -5770,7 +5957,7 @@ static void do_resolve() {
         D3D11_RECT r{ std::max<LONG>((x0 + hostX) * g_resScale, 0), std::max<LONG>((y0 + hostY) * g_resScale, 0),
                       std::min<LONG>((x1 + hostX) * g_resScale, W), std::min<LONG>((y1 + hostY) * g_resScale, H) };
         if (kWholeR || (r.left <= 0 && r.top <= 0 && r.right >= W && r.bottom >= H))
-            g_ctx->ClearDepthStencilView(depthRt->dsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, zc, (UINT8)(dv & 0xFF));
+            rt_clear_ds(depthRt, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, zc, (UINT8)(dv & 0xFF));
         else if (r.right > r.left && r.bottom > r.top) {
             sync_depth_alias(depthRt, g_regs[R_DEPTH_INFO] & 0xFFF, pitch);
             depth_clear_rects(depthRt, { r }, zc, (UINT8)(dv & 0xFF), true);

@@ -894,8 +894,29 @@ then blurred again by FD7D1B6E); distant areas lean on the copy, whose few taps 
 `s2=(1.0).xxxx` in that composite shows the full-res scene only (sharp wall). The bigger issue on the user's machine: resscale 2 with a
 1440p output is no supersampling at all and FXAA can't stop thin lines and lights shimmering (episode 22 opening;
 replays\ep22_open.txt, out of git, plays the menu path from the completed save). resscale 4 held 60 fps in that pan, ~33 fps after.
-MSAA is being added (MSAA_PLAN.md).
+MSAA: see the next section.
 
 Also: `ASURA_FILTERLOG=1` logs each texture's filter, LOD range and bias ([filter]; large positive biases are UE3 fading in newly
 streamed mips over 1-4 s, always ending at 0); `ASURA_MIPLOG=1`; `ASURA_LODBIAS=<f>` adds to every sampler's bias; surface dumps
 (`ASURA_DUMPFRAME`) copy the top level of mip-mapped surfaces (they failed silently before).
+
+### MSAA (2026-12-01)
+
+`msaa = 0/2/4/8` in asura.ini, the launcher and the Options menu (restart), `ASURA_MSAA=n` by hand. Each EDRAM target (`Rt`) wider
+than 960 gets a multisampled twin (xenos.cpp ms_*), created on first use and only 720 guest rows tall (the host targets are allocated
+for 10 MB of EDRAM: 2048 rows for the 720-row scene; a twin that size at 2x/4x would be 335 MB). `Rt::ms` says which copy is newer.
+- issue_draw: colour with depth, depth into a target that already has a twin (the z-prepass), or colour onto a twin holding newer
+  samples go to the twins if the scissor stays inside 720 rows; ms_ready fills a twin from the single-sample target first when that
+  is newer. Other draws use the single-sample targets after ms_resolve.
+- ms_resolve before anything reads a target: do_resolve's blits, sync_depth_alias, sync_color_alias. Colour: a shader average (sizes
+  differ, so no ResolveSubresource). Depth: sample 0 through SV_Depth, stencil rebuilt with 8 bit-masked passes (D3D11.0 can't write
+  stencil from a shader). Whole overwrites of the single-sample target (aliasing carries) mark the twin stale (ms_stale).
+- Clears (fast_clear, stencil clears, depth_clear_rects, resolve clears) go to both copies (rt_clear_color, rt_clear_ds); a full clear
+  of both makes them equal again, so a cleared frame starts without copying.
+- `[msaa]` every 600 frames: draws to twins / single-sample / too tall, resolves and fills per frame. gpuprof marks "msaa resolve/fill".
+Checked: episode 22 opening and episode 1 replay (30,000 frames) at scale 2 + 4x, 60 fps, no visible errors (crowd shadows, throne room);
+most scene draws reach the twins (57-560 a frame), 2-7 resolves and 0-4 fills a frame. Edge pixels with blended values in the scene
+buffer (B700000) 18% -> 33%. At scale 3 + 4x the GPU cost is about the same as without (16.8 ms a frame both ways in episode 22's
+first cutscene); video memory +920 MB. MSAA smooths geometry edges only: shading, textures and the game's half-res post effects are
+untouched, so thin lights and texture detail still shimmer. Possible next steps: one stencil pass with SV_StencilRef where supported,
+resolving only the rows a frame drew.
