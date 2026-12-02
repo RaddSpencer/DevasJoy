@@ -47,7 +47,7 @@ original: higher internal resolutions, 60 fps and modern display options.
 - **Higher resolutions:** render at up to 4x the original 1280x720, independently of the output resolution.
 - **60 fps** as well as the original 30.
 - **Display options:** vsync (with a variable-refresh mode for G-Sync / FreeSync displays), windowed or full screen (Alt+Enter / F11),
-  gamma, anti-aliasing (FXAA) and texture filtering (up to anisotropic).
+  gamma, anti-aliasing (MSAA up to 8x for 3D edges, and FXAA) and texture filtering (up to anisotropic).
 - **Story Mode** (optional): invincibility and automatic QTEs, for playing *Asura's Wrath* as the interactive anime it is.
 - **Button labels:** Xbox, PlayStation or Switch prompts (the PlayStation and Switch sets are built from the game's own icons and are not
   included in releases yet).
@@ -124,7 +124,8 @@ stops short.
 | Frame Rate | 30 or 60 fps (restart to apply) |
 | Vsync | Off, On, or On (FreeSync / G-Sync) for variable-refresh displays |
 | Gamma | Brightness curve, 50-150% |
-| Anti-aliasing | Off, FXAA or FXAA (high) |
+| Anti-aliasing | Off, FXAA or FXAA (high): a final-pass edge filter |
+| Multisampling (MSAA) | Off, 2x, 4x or 8x: smooths the edges of 3D geometry (restart to apply) |
 | Texture Filtering | As the game sets it, bilinear, trilinear or anisotropic |
 | Button Labels | Xbox, PlayStation or Switch prompts |
 | Show FPS | A small frame-rate counter |
@@ -165,6 +166,9 @@ Settings are saved to `asura.ini` in the game folder. Saves go to `saves\`.
   switched off in Options.
 - Now and then an object or its lighting appears a moment after a camera cut.
 - Some shadow flicker in places (for example the mountain in an overhead city shot in episode 8, which Xenia shows too).
+- Some distant objects flicker now and then, mostly the golden ships and Gohma in the space battles.
+- Occasional short frame-rate drops at loading points.
+- MSAA smooths geometry edges only: small lights and fine texture detail can still shimmer (higher internal resolution helps there).
 - Crowd voice lines can repeat or overlap, and music can be loud compared with voices in some scenes.
 
 The full working notes, investigations and debug switches are in [NOTES.md](NOTES.md).

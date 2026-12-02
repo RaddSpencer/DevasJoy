@@ -920,3 +920,14 @@ buffer (B700000) 18% -> 33%. At scale 3 + 4x the GPU cost is about the same as w
 first cutscene); video memory +920 MB. MSAA smooths geometry edges only: shading, textures and the game's half-res post effects are
 untouched, so thin lights and texture detail still shimmer. Possible next steps: one stencil pass with SV_StencilRef where supported,
 resolving only the rows a frame drew.
+
+### Test sessions: test_play.cmd and tools\play_report.cmd (2026-12-01)
+
+`test_play.cmd` (repo root): plays with asura.ini's settings from the completed save (every episode open), `--log` plus
+`ASURA_GPUPROF=1`, pad recorded to `replays\play_<stamp>.txt` (replay a spot with `ASURA_INPUTPLAY`), log `logs\play_<stamp>.log`.
+F9 after a visual bug saves the last 150 frames (pictures and draw lists) to `host\build\_debug_capture\f9_<frame>\`; hitches over
+150 ms save a picture to `_debug_capture\hitches\`. `tools\play_report.cmd [log]` (default the newest play log, also written as
+`<log>_report.txt`): [perf] windows below target, [hitch] frames by cause (game thread / draw submission / GPU-present / uploads /
+compiles) with the 25 worst, [gpuprof] windows above 90% of the frame budget with their top passes, video memory, MSAA use, and the
+session's F9 folders. On the episode 1 MSAA replay it showed 57 late frames, 49 of them in the game's own code at loads; the worst is
+a 1068 ms stall at frame 18459 (game thread), still to look at.

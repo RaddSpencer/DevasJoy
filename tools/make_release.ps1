@@ -111,7 +111,7 @@ Setup
 Run asura_setup.exe again at any time to add DLC.
 
 Playing
-  - Options (resolution, frame rate, Story Mode, vsync, button labels...): in asura_launcher.exe, or press
+  - Options (resolution, frame rate, anti-aliasing and MSAA, Story Mode, vsync, button labels...): in asura_launcher.exe, or press
     Back/View on the pad or F1 on the title screen.
   - Language: chosen in asura_launcher.exe. English or Japanese with their own voices, or French, German,
     Italian or Spanish text and subtitles over the English voices, as far as your copy of the game has them.
@@ -141,7 +141,7 @@ What to try
   2. The first start: the "Compiling shaders" screen should reach 100% and the game should start.
      Roughly how long did it take?
   3. Play as far as you like. Episodes 1-3 are the best start; the DLC episodes if you have them.
-  4. Options (asura_launcher.exe, or Back/View or F1 on the title screen): Internal Resolution, Frame Rate
+  4. Options (asura_launcher.exe, or Back/View or F1 on the title screen): Internal Resolution, Multisampling (MSAA), Frame Rate
      30/60, Vsync, full screen (Alt+Enter), Story Mode, Button Labels. Does each change do what it says?
      Language (launcher): do menus, subtitles and voices come up in the language you chose?
   5. Saving and loading: quit and continue later. Does your progress come back?
@@ -176,6 +176,9 @@ Known issues in this build (no need to report these)
     which also happens in Xenia).
   - Crowd voice lines can repeat or overlap, and music can be loud compared with voices in some scenes.
   - The first start, and the first start of each new build, takes a few minutes for the shaders.
+  - Some distant objects flicker now and then, mostly the golden ships and Gohma in the space battles.
+  - Occasional short frame-rate drops at loading points.
+  - MSAA smooths the edges of 3D geometry only: small lights and fine texture detail can still shimmer.
 "@ | Set-Content -Encoding utf8 "$Out\BETA_TESTING.txt"
 
 @"
