@@ -1,4 +1,4 @@
-﻿# Summary of a test session's log (test_play.cmd): where the frame rate dropped and why.
+# Summary of a test session's log (test_play.cmd): where the frame rate dropped and why.
 # usage: powershell -ExecutionPolicy Bypass -File tools\play_report.ps1 [logs\play_<date>_<time>.log]   (default: the newest logs\play_*.log)
 #   - frame-rate windows ([perf], every 300 frames) that missed the target
 #   - late frames ([hitch]) by cause, and the worst ones with their breakdown
@@ -30,6 +30,7 @@ $h = foreach ($l in $lines) {
                 'GPU / present wait' = [double]$matches[6]; 'texture uploads' = [double]$matches[4]; 'waiting on the game' = [double]$matches[8] }
         $cause = ($c.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 1).Key
         if ([int]$matches[12] -gt 0) { $cause = 'shader compile' }
+        if ($l.Contains('capture=1')) { $cause = 'F9 / picture saving (the capture itself)' }
         [pscustomobject]@{ f = [int]$matches[1]; ms = [double]$matches[2]; cause = $cause; uploadKB = [int]$matches[11]; readKB = [int]$matches[14]; level = $matches[16]; line = $l }
     }
 }
@@ -45,8 +46,8 @@ if ($h) {
 # ---- GPU time ----
 $gp = @(); for ($i = 0; $i -lt $lines.Count; $i++) {
     if ($lines[$i] -match '^\[gpuprof\] frame=(\d+) scale=(\d+): GPU ([\d.]+) ms') {
-        $top = @(); for ($k = 1; $k -le 3 -and $i + $k -lt $lines.Count; $k++) { if ($lines[$i + $k] -match '^\[gpuprof\]\s+([\d.]+) ms\s+(.*)$') { $top += "$($matches[2]) $($matches[1])" } }
-        $gp += [pscustomobject]@{ f = [int]$matches[1]; scale = $matches[2]; ms = [double]$matches[3]; top = $top -join '; ' }
+        $m = $matches.Clone(); $top = @(); for ($k = 1; $k -le 3 -and $i + $k -lt $lines.Count; $k++) { if ($lines[$i + $k] -match '^\[gpuprof\]\s+([\d.]+) ms\s+(.*)$') { $top += "$($matches[2]) $($matches[1])" } }
+        $gp += [pscustomobject]@{ f = [int]$m[1]; scale = $m[2]; ms = [double]$m[3]; top = $top -join '; ' }
     }
 }
 if ($gp) {
@@ -65,6 +66,6 @@ $start = (Get-Item $Log).CreationTime
 if (Test-Path $cap) {
     $f9 = @(Get-ChildItem $cap -Directory -Filter 'f9_*' | Where-Object { $_.CreationTime -ge $start })
     "`n== F9 captures this session: $($f9.Count)"; foreach ($d in $f9) { "  $($d.FullName)" }
-    $hp = @(Get-ChildItem (Join-Path $cap 'hitches') -Filter '*.bmp' -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $start })
+    $hp = @(Get-ChildItem -Include '*.bmp','*.png' -Path (Join-Path $cap 'hitches\*') -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -ge $start })
     if ($hp) { "== Hitch pictures this session: $($hp.Count) in $(Join-Path $cap 'hitches')" }
 }

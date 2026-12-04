@@ -2265,6 +2265,11 @@ struct Rt {
     ComPtr<ID3D11DepthStencilView> msDsv;
     ComPtr<ID3D11ShaderResourceView> msSrv, msStencilSrv;
     int ms = 0;                                                             // 0: single-sample newer (or no twin), 1: both the same, 2: twin newer
+    // Where the newer copy differs (host pixels): ms 2, the twin's draws since the two were last the same; ms 0, what was written to the
+    // single-sample target since then. A resolve or fill only covers that. Empty (right <= left) with ms 0 on a new twin means all of it.
+    D3D11_RECT msDirty{};
+    uint8_t stBits = 0xFF;                                                  // depth: stencil bits that may be non-zero (copied a bit per pass)
+    bool msFull = true;                                                     // ms 0: the whole target differs (a new twin, a whole rewrite)
     bool isDepth = false, msFailed = false;
 };
 static std::unordered_map<uint64_t, Rt*> g_rts;
@@ -2883,8 +2888,13 @@ static void qte_note_texture(uint32_t base, uint64_t hash, uint32_t fmt, uint32_
     bool& mashBurst = g_mashBurst;
     const bool mashRecent = story_mash_recent();
     if (!mashRecent) mashBurst = false;
+    // The combat prompts Story Mode presses (the Y medallion, B) by content hash alone: the UI textures move between episodes. In episodes 3-6
+    // the same icons were at 014D0000 / 014CE000 (Y medallion, table 014D2000) and 014E0000 / 014DE000 (B, table 014DA000), so none was
+    // recognised and every in-combat prompt went unanswered (the user's run, logs\play_20261202_205422, its F9 draw lists). The trigger and
+    // stick icons stay tied to their address: RT is also the BURST prompt left to the player, and LS / RS share a hash.
+    auto byHash = [&](const QteTex& q) { return q.hash && q.hash == h && (q.action == QTE_B || (q.action & QTE_YC)); };
     for (const QteTex& q : kQteTex)
-        if ((q.addr == base && (q.hash == 0 || q.hash == h)) || ((kHidePrompts || hideMash) && !(q.action & QTE_Y) && q.hash && q.hash == h)) {
+        if ((q.addr == base && (q.hash == 0 || q.hash == h)) || byHash(q) || ((kHidePrompts || hideMash) && !(q.action & QTE_Y) && q.hash && q.hash == h)) {
             if (q.action & QTE_Y) { g_qteFrame |= q.action; continue; }       // noted for xam.cpp, never hidden here (the Y icon's own rule is below)
             g_qteFrame |= q.action;
             if (q.action == QTE_RT && mashRecent && !kHidePrompts && !mashBurst) { mashBurst = true; fprintf(stderr, "[qte] f=%llu tug of war: RT BURST prompt, shown and left to the player\n", (unsigned long long)g_frame); }
@@ -4258,7 +4268,7 @@ static ID3D11DepthStencilState* ms_ds(int bit) {
     return e.Get();
 }
 static void ms_pass(ID3D11RenderTargetView* rtv, ID3D11DepthStencilView* dsv, ID3D11PixelShader* ps, ID3D11ShaderResourceView* src,
-                    ID3D11DepthStencilState* ds, UINT ref, uint32_t w, uint32_t h) {
+                    ID3D11DepthStencilState* ds, UINT ref, uint32_t w, uint32_t h, const D3D11_RECT& area) {
     if (!ps) return;
     ID3D11ShaderResourceView* nul[32] = {};
     g_ctx->PSSetShaderResources(0, 32, nul);
@@ -4274,56 +4284,92 @@ static void ms_pass(ID3D11RenderTargetView* rtv, ID3D11DepthStencilView* dsv, ID
     g_ctx->RSSetState(get_rs(0, true, true, 0, 0));
     D3D11_VIEWPORT vp{ 0, 0, (float)w, (float)h, 0, 1 };
     g_ctx->RSSetViewports(1, &vp);
-    D3D11_RECT sc{ 0, 0, (LONG)w, (LONG)h };
-    g_ctx->RSSetScissorRects(1, &sc);
+    g_ctx->RSSetScissorRects(1, &area);                                     // only the part that differs
     g_ctx->PSSetShaderResources(0, 1, &src);
     g_ctx->Draw(3, 0);
     g_ctx->PSSetShaderResources(0, 1, nul);
     ID3D11RenderTargetView* none[1] = { nullptr };
     g_ctx->OMSetRenderTargets(1, none, nullptr);
 }
-static void ms_copy_depth(ID3D11DepthStencilView* to, ID3D11ShaderResourceView* depth, ID3D11ShaderResourceView* stencil, bool fromMs, uint32_t w, uint32_t h) {
-    ms_pass(nullptr, to, ms_ps(fromMs ? 2 : 3), depth, ms_ds(-1), 0, w, h);          // depth, stencil cleared
-    for (int b = 0; b < 8; b++) ms_pass(nullptr, to, ms_ps((fromMs ? 4 : 12) + b), stencil, ms_ds(b), 0xFF, w, h);
+// Depth, then stencil a bit per pass, but only the bits the game may have set (r->stBits): 9 passes over 8 samples were most of the
+// MSAA cost at 4x scale (logs\play_20261202_205422).
+static void ms_copy_depth(Rt* r, ID3D11DepthStencilView* to, ID3D11ShaderResourceView* depth, ID3D11ShaderResourceView* stencil, bool fromMs, uint32_t w, uint32_t h, const D3D11_RECT& area) {
+    ms_pass(nullptr, to, ms_ps(fromMs ? 2 : 3), depth, ms_ds(-1), 0, w, h, area);          // depth, stencil cleared
+    static const bool kAll = getenv("ASURA_MSAAFULL") != nullptr;           // as before: every bit, the whole target (A/B tests)
+    for (int b = 0; b < 8; b++) if (kAll || ((r->stBits >> b) & 1)) ms_pass(nullptr, to, ms_ps((fromMs ? 4 : 12) + b), stencil, ms_ds(b), 0xFF, w, h, area);
+}
+static bool rect_empty(const D3D11_RECT& q) { return q.right <= q.left || q.bottom <= q.top; }
+static void rect_add(D3D11_RECT& to, const D3D11_RECT& q) {
+    if (rect_empty(q)) return;
+    if (rect_empty(to)) { to = q; return; }
+    to.left = std::min(to.left, q.left); to.top = std::min(to.top, q.top); to.right = std::max(to.right, q.right); to.bottom = std::max(to.bottom, q.bottom);
+}
+// The part of the twin's rows a resolve or fill has to cover.
+static D3D11_RECT ms_area(const Rt* r, uint32_t w, uint32_t h, bool full) {
+    D3D11_RECT a{ 0, 0, (LONG)w, (LONG)h };
+    static const bool kAll = getenv("ASURA_MSAAFULL") != nullptr;
+    if (full || kAll) return a;
+    a.left = std::max(a.left, r->msDirty.left); a.top = std::max(a.top, r->msDirty.top);
+    a.right = std::min(a.right, r->msDirty.right); a.bottom = std::min(a.bottom, r->msDirty.bottom);
+    return a;
 }
 // The single-sample target is about to be read (or partly written): bring the twin's newer samples back into it.
-static uint64_t g_msStat[5];                                               // draws: twin, wide single-sample, too tall; passes: resolve, fill
+static uint64_t g_msStat[7];                                               // draws: twin, wide single-sample, too tall; passes: resolve, fill; pixels: resolved, filled (host)
 static void ms_resolve(Rt* r) {
     if (!r || r->ms != 2) return;
-    g_msStat[3]++;
-    if (kGpuProf) gpuprof_mark("msaa resolve");
     const uint32_t w = r->w * g_resScale, h = ms_rows(r);
-    if (r->isDepth) ms_copy_depth(r->dsv.Get(), r->msSrv.Get(), r->msStencilSrv.Get(), true, w, h);
-    else ms_pass(r->rtv.Get(), nullptr, ms_ps(0), r->msSrv.Get(), nullptr, 0, w, h);
-    r->ms = 1;
+    const D3D11_RECT a = ms_area(r, w, h, false);
+    r->ms = 1; r->msDirty = {};
+    if (rect_empty(a)) return;
+    g_msStat[3]++; g_msStat[5] += (uint64_t)(a.right - a.left) * (a.bottom - a.top);
+    if (kGpuProf) gpuprof_mark(r->isDepth ? "msaa resolve depth" : "msaa resolve colour");
+    if (r->isDepth) ms_copy_depth(r, r->dsv.Get(), r->msSrv.Get(), r->msStencilSrv.Get(), true, w, h, a);
+    else ms_pass(r->rtv.Get(), nullptr, ms_ps(0), r->msSrv.Get(), nullptr, 0, w, h, a);
 }
 // The twin is about to be drawn into: create it, and bring the single-sample target's newer contents into it. False: can't.
 static bool ms_ready(Rt* r) {
+    if (!r->msTex) r->msFull = true;
     if (!ms_create(r)) return false;
     if (r->ms == 0) {
-        g_msStat[4]++;
-        if (kGpuProf) gpuprof_mark("msaa fill");
         const uint32_t w = r->w * g_resScale, h = ms_rows(r);
-        if (r->isDepth) ms_copy_depth(r->msDsv.Get(), r->srv.Get(), r->stencilSrv.Get(), false, w, h);
-        else ms_pass(r->msRtv.Get(), nullptr, ms_ps(1), r->srv.Get(), nullptr, 0, w, h);
-        r->ms = 1;
+        const D3D11_RECT a = ms_area(r, w, h, r->msFull);
+        if (!rect_empty(a)) {
+            g_msStat[4]++; g_msStat[6] += (uint64_t)(a.right - a.left) * (a.bottom - a.top);
+            if (kGpuProf) gpuprof_mark(r->isDepth ? "msaa fill depth" : "msaa fill colour");
+            if (r->isDepth) ms_copy_depth(r, r->msDsv.Get(), r->srv.Get(), r->stencilSrv.Get(), false, w, h, a);
+            else ms_pass(r->msRtv.Get(), nullptr, ms_ps(1), r->srv.Get(), nullptr, 0, w, h, a);
+        }
+        r->ms = 1; r->msFull = false; r->msDirty = {};
     }
     return true;
 }
-// Something other than a draw wrote the single-sample target whole: the twin is out of date.
-static void ms_stale(Rt* r) { if (r && r->msTex) r->ms = 0; }
-// Clears go to both, so a cleared target needs no copying either way. ms == 2 (twin newer) stays: the twin holds the frame's samples,
-// and the single-sample rows below the twin still get the clear.
+// Something other than a draw to the twin wrote the single-sample target: the twin is out of date there (area, host pixels), or
+// everywhere (null). The callers bring the twin's samples back first, so ms is 0 or 1 here.
+static void ms_stale(Rt* r, const D3D11_RECT* area = nullptr) {
+    if (!r || !r->msTex) return;
+    if (!area || r->ms == 2) { r->ms = 0; r->msFull = true; r->msDirty = {}; return; }
+    if (r->ms == 1) { r->ms = 0; r->msFull = false; r->msDirty = *area; }
+    else if (!r->msFull) rect_add(r->msDirty, *area);
+}
+// A draw went to the twin: it is newer there.
+static void ms_drawn(Rt* r, const D3D11_RECT& area) {
+    if (r->ms != 2) { r->ms = 2; r->msDirty = area; } else rect_add(r->msDirty, area);
+}
+// Clears go to both copies (whatever their state), so a whole clear leaves them the same and a partial one changes nothing about
+// where they differ.
 static void rt_clear_color(Rt* r, const float c[4], const D3D11_RECT* rects = nullptr, UINT n = 0) {
     auto one = [&](ID3D11RenderTargetView* v) { if (rects) { if (g_ctx1) g_ctx1->ClearView(v, c, rects, n); } else g_ctx->ClearRenderTargetView(v, c); };
     one(r->rtv.Get());
-    if (r->msTex && r->ms != 0) { one(r->msRtv.Get()); if (!rects) r->ms = 1; }
+    if (r->msTex) { one(r->msRtv.Get()); if (!rects) { r->ms = 1; r->msFull = false; r->msDirty = {}; } }
 }
 static void rt_clear_ds(Rt* r, UINT flags, float z, UINT8 s) {
     g_ctx->ClearDepthStencilView(r->dsv.Get(), flags, z, s);
-    if (r->msTex && r->ms != 0) { g_ctx->ClearDepthStencilView(r->msDsv.Get(), flags, z, s); if (flags == (D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL)) r->ms = 1; }
+    if (r->msTex) {
+        g_ctx->ClearDepthStencilView(r->msDsv.Get(), flags, z, s);
+        if (flags & D3D11_CLEAR_STENCIL) r->stBits = s;
+        if (flags == (D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL)) { r->ms = 1; r->msFull = false; r->msDirty = {}; }
+    } else if (flags & D3D11_CLEAR_STENCIL) r->stBits = s;
 }
-
 static void do_resolve();
 static void sync_depth_alias(Rt* depth, uint32_t base, uint32_t pitch);
 static void sync_color_alias(Rt* r, uint32_t base, uint32_t fmt, uint32_t pitch);
@@ -4339,7 +4385,8 @@ static bool is_7e3_float(uint32_t f) { return f == 3 || f == 12; }
 static void depth_clear_rects_on(Rt* depth, ID3D11DepthStencilView* view, uint32_t hostH, const std::vector<D3D11_RECT>& rects, float z, UINT8 stencil, bool depthToo);
 static void depth_clear_rects(Rt* depth, const std::vector<D3D11_RECT>& rects, float z, UINT8 stencil, bool depthToo) {
     depth_clear_rects_on(depth, depth->dsv.Get(), depth->h * g_resScale, rects, z, stencil, depthToo);
-    if (depth->msTex && depth->ms != 0) depth_clear_rects_on(depth, depth->msDsv.Get(), ms_rows(depth), rects, z, stencil, depthToo);   // the twin too (rt_clear_ds)
+    if (depth->msTex) depth_clear_rects_on(depth, depth->msDsv.Get(), ms_rows(depth), rects, z, stencil, depthToo);   // the twin too (rt_clear_ds)
+    depth->stBits |= stencil;
 }
 static void depth_clear_rects_on(Rt* depth, ID3D11DepthStencilView* view, uint32_t hostH, const std::vector<D3D11_RECT>& rects, float z, UINT8 stencil, bool depthToo) {
     ID3D11ShaderResourceView* nul[32] = {};
@@ -4716,9 +4763,11 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
         // samples go to the multisampled twins, if the draw stays inside the rows a twin covers. Others go to the single-sample
         // targets, which get the twins' samples first.
         bool useMs = false;
+        D3D11_RECT area{ 0, 0, 0, 0 };                                      // what the draw can touch, host pixels (its scissor)
         if (msaa_samples() > 1 && !mx && pitch >= 960) {
             int sx0, sy0, sx1, sy1; compute_scissor(sx0, sy0, sx1, sy1);
             int hx, hy; host_tile_shift(hx, hy);
+            area = { std::max(sx0 + hx, 0) * (LONG)g_resScale, std::max(sy0 + hy, 0) * (LONG)g_resScale, std::max(sx1 + hx, 0) * (LONG)g_resScale, std::max(sy1 + hy, 0) * (LONG)g_resScale };
             bool anyCol = false, colNewer = false;
             for (Rt* c : cols) if (c) { anyCol = true; if (c->ms == 2) colNewer = true; }
             if (sy1 + hy <= (int)kMsRows) useMs = anyCol ? (dep != nullptr || colNewer) : (dep && dep->msTex);
@@ -4727,20 +4776,26 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
             g_msStat[useMs ? 0 : sy1 + hy <= (int)kMsRows ? 1 : 2]++;
             static uint64_t lastF = 0;                                      // [msaa] every 600 frames
             if (g_frame >= lastF + 600) {
-                if (lastF) fprintf(stderr, "[msaa] frame=%llu per frame: %.1f draws to twins, %.1f wide draws single-sample, %.1f too tall; %.1f resolves, %.1f fills\n",
-                                   (unsigned long long)g_frame, g_msStat[0] / 600.0, g_msStat[1] / 600.0, g_msStat[2] / 600.0, g_msStat[3] / 600.0, g_msStat[4] / 600.0);
+                const double full = 1280.0 * 720.0 * g_resScale * g_resScale;  // pixels as whole 720p screens at this scale
+                if (lastF) fprintf(stderr, "[msaa] frame=%llu per frame: %.1f draws to twins, %.1f wide draws single-sample, %.1f too tall; %.1f resolves (%.2f screens), %.1f fills (%.2f screens)\n",
+                                   (unsigned long long)g_frame, g_msStat[0] / 600.0, g_msStat[1] / 600.0, g_msStat[2] / 600.0, g_msStat[3] / 600.0, g_msStat[5] / 600.0 / full,
+                                   g_msStat[4] / 600.0, g_msStat[6] / 600.0 / full);
                 memset(g_msStat, 0, sizeof(g_msStat)); lastF = g_frame;
             }
         }
         const bool depWrites = dep && (dc & 5);                             // depth or stencil written
         for (int i = 0; i < 4; i++) {
             if (!cols[i]) continue;
-            if (useMs) { rtvs[i] = cols[i]->msRtv.Get(); cols[i]->ms = 2; }
-            else { ms_resolve(cols[i]); ms_stale(cols[i]); }
+            // Without MSAA running the area is empty: the whole target is taken as written (ms_stale with null)
+            const D3D11_RECT* a = rect_empty(area) ? nullptr : &area;
+            if (useMs) { rtvs[i] = cols[i]->msRtv.Get(); ms_drawn(cols[i], area); }
+            else { ms_resolve(cols[i]); ms_stale(cols[i], a); }
         }
         if (dep) {
-            if (useMs) { dsv = dep->msDsv.Get(); if (depWrites) dep->ms = 2; }
-            else { ms_resolve(dep); if (depWrites) ms_stale(dep); }
+            if ((dc & 1) && ((g_regs[R_STENCIL] >> 16) & 0xFF)) dep->stBits |= (uint8_t)((g_regs[R_STENCIL] >> 16) & 0xFF);   // may write stencil
+            const D3D11_RECT* a = rect_empty(area) ? nullptr : &area;
+            if (useMs) { dsv = dep->msDsv.Get(); if (depWrites) ms_drawn(dep, area); }
+            else { ms_resolve(dep); if (depWrites) ms_stale(dep, a); }
         }
     }
     if (memcmp(rtvs, g_curRtv, sizeof(rtvs)) || dsv != g_curDsv) {
@@ -6083,11 +6138,33 @@ static void save_shot(ID3D11Texture2D* st, const D3D11_TEXTURE2D_DESC& d, uint64
 struct ShotPixels { std::vector<uint8_t> px; uint32_t w = 0, h = 0, pitch = 0; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN; std::string path; };
 static std::mutex g_shotWriteLock; static std::condition_variable g_shotWriteCv; static std::deque<ShotPixels> g_shotWrites;
 static std::atomic<int> g_shotWritesBusy{0};
+// 32-bit BGRA rows as a PNG (WIC; the calling thread has COM). An F9 capture of 150 BMPs was 1.2 GB, about 8 MB a frame; as PNGs about a tenth.
+static bool write_png(const std::string& path, const uint8_t* bgra, uint32_t w, uint32_t h) {
+    ComPtr<IWICImagingFactory> f; ComPtr<IWICBitmapEncoder> enc; ComPtr<IWICStream> stream; ComPtr<IWICBitmapFrameEncode> frame;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f))) || FAILED(f->CreateStream(&stream)) ||
+        FAILED(stream->InitializeFromFilename(std::wstring(path.begin(), path.end()).c_str(), GENERIC_WRITE)) ||
+        FAILED(f->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) || FAILED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
+        FAILED(enc->CreateNewFrame(&frame, nullptr)) || FAILED(frame->Initialize(nullptr))) return false;
+    // Alpha is always 255: written as 24-bit (the PNG encoder takes 24bppBGR; given 32bppBGR it switches the format, and 4-byte rows came out striped)
+    std::vector<uint8_t> rgb((size_t)w * h * 3);
+    for (size_t i = 0, n = (size_t)w * h; i < n; i++) { rgb[i * 3] = bgra[i * 4]; rgb[i * 3 + 1] = bgra[i * 4 + 1]; rgb[i * 3 + 2] = bgra[i * 4 + 2]; }
+    WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
+    return SUCCEEDED(frame->SetSize(w, h)) && SUCCEEDED(frame->SetPixelFormat(&pf)) && IsEqualGUID(pf, GUID_WICPixelFormat24bppBGR) &&
+           SUCCEEDED(frame->WritePixels(h, w * 3, (UINT)rgb.size(), rgb.data())) && SUCCEEDED(frame->Commit()) && SUCCEEDED(enc->Commit());
+}
 static void shot_writer() {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     for (;;) {
         ShotPixels s;
         { std::unique_lock<std::mutex> lk(g_shotWriteLock); g_shotWriteCv.wait(lk, [] { return !g_shotWrites.empty(); }); s = std::move(g_shotWrites.front()); g_shotWrites.pop_front(); }
-        if (FILE* f = fopen(s.path.c_str(), "wb")) {
+        if (s.path.size() > 4 && _stricmp(s.path.c_str() + s.path.size() - 4, ".png") == 0) {
+            std::vector<uint8_t> px((size_t)s.w * s.h * 4);
+            for (uint32_t y = 0; y < s.h; y++) {
+                const uint8_t* src = s.px.data() + (size_t)y * s.pitch; uint8_t* o = px.data() + (size_t)y * s.w * 4;
+                for (uint32_t x = 0; x < s.w; x++) { uint8_t r, g, b; back_px(src + x * 4, s.fmt, r, g, b); o[x * 4] = b; o[x * 4 + 1] = g; o[x * 4 + 2] = r; o[x * 4 + 3] = 255; }
+            }
+            if (!write_png(s.path, px.data(), s.w, s.h)) fprintf(stderr, "[capture] could not write %s\n", s.path.c_str());
+        } else if (FILE* f = fopen(s.path.c_str(), "wb")) {
             BITMAPFILEHEADER fh{}; BITMAPINFOHEADER ih{};
             fh.bfType = 0x4D42; fh.bfOffBits = sizeof(fh) + sizeof(ih); fh.bfSize = fh.bfOffBits + s.w * s.h * 4;
             ih.biSize = sizeof(ih); ih.biWidth = s.w; ih.biHeight = -(LONG)s.h; ih.biPlanes = 1; ih.biBitCount = 32; ih.biCompression = BI_RGB;
@@ -6116,7 +6193,7 @@ static void write_mapped_async(const D3D11_MAPPED_SUBRESOURCE& ms, const D3D11_T
 // For a copy that must be read now (the F9 ring reuses its slots): waits for the GPU, but the file is still written elsewhere.
 static void save_shot_async(ID3D11Texture2D* st, const D3D11_TEXTURE2D_DESC& d, uint64_t frame, const char* dir) {
     D3D11_MAPPED_SUBRESOURCE ms; if (FAILED(g_ctx->Map(st, 0, D3D11_MAP_READ, 0, &ms))) return;
-    write_mapped_async(ms, d, std::string(dir) + S("\\shot_%06llu.bmp", (unsigned long long)frame));
+    write_mapped_async(ms, d, std::string(dir) + S("\\shot_%06llu.png", (unsigned long long)frame));
     g_ctx->Unmap(st, 0);
 }
 struct PendingShot { ComPtr<ID3D11Texture2D> st; D3D11_TEXTURE2D_DESC d{}; uint64_t frame = 0; std::string path; };
@@ -6186,8 +6263,12 @@ static void shot_ring() {
     static ComPtr<ID3D11VertexShader> vs; static ComPtr<ID3D11PixelShader> ps; static ComPtr<ID3D11SamplerState> samp;
     d.Width = rw; d.Height = rh;
     d.BindFlags = 0; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MiscFlags = 0;
-    if (d.Width != w || d.Height != h) {
-        tex.clear(); frames.clear(); tex.resize(kN); frames.assign(kN, ~0ull); next = 0; w = d.Width; h = d.Height;
+    // The output size too, not only the kept size: going from a 2332x1312 window to 2560x1440 fullscreen keeps 1920x1080 either way, and the
+    // old-size copy left 'full' unchanged (CopyResource between sizes does nothing), so every frame of all 34 captures in
+    // logs\play_20261202_205422 was the same black frame from the switch.
+    static uint32_t ow = 0, oh = 0;
+    if (d.Width != w || d.Height != h || bw != ow || bh != oh) {
+        tex.clear(); frames.clear(); tex.resize(kN); frames.assign(kN, ~0ull); next = 0; w = d.Width; h = d.Height; ow = bw; oh = bh;
         full.Reset(); fullSrv.Reset(); ringSmall.Reset(); smallRtv.Reset();
         if (scaled) {
             D3D11_TEXTURE2D_DESC f{}; g_backTex->GetDesc(&f); f.BindFlags = D3D11_BIND_SHADER_RESOURCE; f.Usage = D3D11_USAGE_DEFAULT; f.CPUAccessFlags = 0; f.MiscFlags = 0;
@@ -6335,7 +6416,7 @@ static void write_shot() {
     if (g_frame == g_hitchShotFrame) {                                      // the frame after a long hitch ([hitch]): what was on screen
         const std::string dir = exe_dir() + "\\_debug_capture";
         CreateDirectoryA(dir.c_str(), nullptr); CreateDirectoryA((dir + "\\hitches").c_str(), nullptr);
-        queue_shot(dir + S("\\hitches\\hitch_%06llu.bmp", (unsigned long long)(g_frame - 1)));
+        queue_shot(dir + S("\\hitches\\hitch_%06llu.png", (unsigned long long)(g_frame - 1)));
     }
     if (g_shotRingSize > 0) shot_ring();
     static const char* envDir = getenv("ASURA_SHOTDIR");                       // set: a frame every BCR2_SHOTEVERY (default 60) goes there as well
@@ -6373,7 +6454,7 @@ static void write_shot() {
         burstDir.clear(); if (!every || (g_frame % every) != 0 || !inRange) return;
     }
     const char* dir = burst ? burstDir.c_str() : envDir;
-    queue_shot(std::string(dir) + S("\\shot_%06llu.bmp", (unsigned long long)g_frame));   // read back and written later: no stall here
+    queue_shot(std::string(dir) + S("\\shot_%06llu.png", (unsigned long long)g_frame));   // read back and written later: no stall here
 }
 
 // BCR2_DUMPFRAME=n with BCR2_SHOTDIR: log frame n's draws and resolves, then write each resolved surface as a BMP.
