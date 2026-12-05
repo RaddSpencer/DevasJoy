@@ -165,6 +165,39 @@ static const int g_shotRingSize = getenv("ASURA_SHOTRING") ? atoi(getenv("ASURA_
 static uint64_t g_frame = 0;
 uint64_t xma_log_frame() { return g_frame; }
 std::atomic<int64_t> g_shotFileFrame{-1};                                  // ASURA_SHOTAFTERFILE: the frame its file was opened (kfile.cpp)                               // the frame number for audio logs (xma.cpp)
+// ASURA_SHOTFILES="<file name text>:<from>-<to>;...": like ASURA_SHOTAFTERFILE for several cinematics in one run (an autopilot run
+// through an episode): each window counts from its own file's first open (kfile.cpp). With ASURA_SHOTDIR and ASURA_SHOTEVERY.
+struct ShotFile { std::string text; long long from = 0, to = -1; std::atomic<int64_t> at{-1}; };
+static std::deque<ShotFile>& shotfiles() {
+    static std::deque<ShotFile> v = [] {
+        std::deque<ShotFile> r;
+        const char* e = getenv("ASURA_SHOTFILES");
+        std::string s = e ? e : "";
+        size_t i = 0;
+        while (i < s.size()) {
+            size_t j = s.find(';', i); if (j == std::string::npos) j = s.size();
+            const std::string item = s.substr(i, j - i); i = j + 1;
+            const size_t c = item.rfind(':'); if (c == std::string::npos) continue;
+            r.emplace_back(); r.back().text = item.substr(0, c);
+            sscanf(item.c_str() + c + 1, "%lld-%lld", &r.back().from, &r.back().to);
+        }
+        return r;
+    }();
+    return v;
+}
+static bool shotfiles_on() { return !shotfiles().empty(); }
+void shotfiles_note_open(const std::string& name) {
+    for (auto& f : shotfiles())
+        if (f.at.load() < 0 && name.find(f.text) != std::string::npos) {
+            f.at = (int64_t)g_frame;
+            fprintf(stderr, "[shotfiles] %s opened at frame %llu: saving frames %llu-%llu\n", name.c_str(), (unsigned long long)g_frame,
+                    (unsigned long long)(g_frame + f.from), (unsigned long long)(g_frame + f.to));
+        }
+}
+static bool shotfiles_in_range(uint64_t fr) {
+    for (auto& f : shotfiles()) { const int64_t a = f.at.load(); if (a >= 0 && (long long)fr >= a + f.from && (long long)fr <= a + f.to) return true; }
+    return false;
+}
 static ComPtr<ID3D11Device> g_dev;
 static ComPtr<ID3D11DeviceContext> g_ctx;
 static ComPtr<ID3D11DeviceContext1> g_ctx1;
@@ -661,7 +694,10 @@ static bool device_init() {
     D3D11_BUFFER_DESC ib{}; ib.ByteWidth = kIbRingSize; ib.Usage = D3D11_USAGE_DYNAMIC; ib.BindFlags = D3D11_BIND_INDEX_BUFFER; ib.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     g_dev->CreateBuffer(&ib, nullptr, &g_ibRing);
 
-    // Rectangle list: emit the fourth corner, opposite the corner between the two shorter edges.
+    // Rectangle list: emit the fourth corner, opposite the corner between the two shorter edges. The strip is C, A, B, D: triangles
+    // (C,A,B) and (A,B,D), split along the A-B diagonal. It was A, C, B, D, whose second triangle (C,B,D) left out the quarter of
+    // the rectangle between A, D and the centre: UE3's motion blur depth downsample (vs 5F992D23) then left a wedge of the half-size
+    // depth at 0 (far), the ships' velocity drew over Asura there, and the motion blur smeared his face as a ship passed behind him.
     std::string gs = std::string(kVOut) +
         "[maxvertexcount(4)] void main(triangle VOut v[3], inout TriangleStream<VOut> os) {\n"
         "  float2 p0=v[0].pos.xy/v[0].pos.w, p1=v[1].pos.xy/v[1].pos.w, p2=v[2].pos.xy/v[2].pos.w;\n"
@@ -669,7 +705,7 @@ static bool device_init() {
         "  int c = (d12>=d01 && d12>=d20) ? 0 : ((d20>=d01) ? 1 : 2);\n"
         "  VOut C=v[c], A=v[(c+1)%3], B=v[(c+2)%3], D;\n"
         "  D.pos=A.pos+B.pos-C.pos; for(int i=0;i<16;i++) D.o[i]=A.o[i]+B.o[i]-C.o[i];\n"
-        "  os.Append(A); os.Append(C); os.Append(B); os.Append(D); }\n";
+        "  os.Append(C); os.Append(A); os.Append(B); os.Append(D); }\n";
     if (auto b = compile_cached(gs, "main", "gs_5_0")) g_dev->CreateGeometryShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_gsRect);
     const char* blitVs = "float4 main(uint i : SV_VertexID) : SV_Position { float2 t=float2((i<<1)&2,i&2); return float4(t.x*2-1,1-t.y*2,0,1); }\n";
     if (auto b = compile_cached(blitVs, "main", "vs_5_0")) g_dev->CreateVertexShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_vsBlit);
@@ -741,7 +777,7 @@ static bool device_init() {
 }
 
 // ---- shader translation ----
-struct TexUse { uint32_t slot, dim; int magf = -1, minf = -1, mipf = -1; };
+struct TexUse { uint32_t slot, dim; int magf = -1, minf = -1, mipf = -1; bool weights = false; };   // weights: the shader reads getWeights on it (shadow filtering)
 struct VfUse { uint32_t slot, stride; };
 struct XShader {
     ComPtr<ID3D11VertexShader> vs;
@@ -1348,6 +1384,7 @@ struct Translator {
             // registers held, and shadows on lit surfaces came out as per-pixel speckle (the bronze figure and ship in episode 1).
             TexUse u{ slot, dim };
             if (texs.find(slot) == texs.end()) texs[slot] = u;
+            texs[slot].weights = true;
             const bool denorm = bits(d0, 25, 1);
             const float ox = sext(bits(d2, 16, 5), 5) * 0.5f, oy = sext(bits(d2, 21, 5), 5) * 0.5f, oz = sext(bits(d2, 26, 5), 5) * 0.5f;
             const std::string uvw = sreg + S(".%c%c%c", comp(srcSw & 3), comp((srcSw >> 2) & 3), comp((srcSw >> 4) & 3));
@@ -1418,6 +1455,20 @@ struct Translator {
                 else smp = S("lerp(gridlerp(T2[%u],SS[%u],uv,tfscale(%u),tfi[%u].xy,l0*tfi[%u].z),gridlerp(T2[%u],SS[%u],uv,tfscale(%u),tfi[%u].xy,l1*tfi[%u].z),lf)",
                              slot, slot, slot, slot, slot, slot, slot, slot, slot, slot);
             } else smp = one("uv");
+            // Magnified reads of a render-scale surface (the bloom and depth-of-field buffers, 1/4 or 1/2 of the screen, drawn back over it):
+            // on the console the small buffer is blended bilinearly across the screen. Here the buffer holds scale x scale blocks of
+            // nearly equal texels, and the hardware filter only blended across the seams between blocks, so glows showed a grid of
+            // steps (the user, explosions in episode 1). tfi.z is the render scale when the bound texture is such a surface with linear
+            // magnification (bind_tex); where a host pixel then covers under 3/4 of a guest texel (the console would magnify), the
+            // fetch blends on the guest grid (gridlerp), as the console does. Pixel shaders without loops only (derivatives).
+            // ASURA_MAGHW=1: the hardware filter everywhere, as before.
+            static const bool kMagHw = getenv("ASURA_MAGHW") != nullptr;
+            if (dim == 1 && !isVs && !hasLoop && !explicitLod && !denorm && !kMagHw && op != 17) {
+                B += S(" float4 tq=%s;\n", smp.c_str());
+                B += S(" if(tfi[%u].z>1.5){float2 gq=max(abs(ddx(uv)),abs(ddy(uv)))/(tfscale(%u)*tfi[%u].xy);"
+                       "if(max(gq.x,gq.y)*tfi[%u].z<0.75)tq=gridlerp(T2[%u],SS[%u],uv,tfscale(%u),tfi[%u].xy,0.0);}\n", slot, slot, slot, slot, slot, slot, slot, slot);
+                smp = "tq";
+            }
         }
         if (op == 17) {                                                     // getCompTexLOD
             if (dim == 3 || explicitLod) B += " float4 t=0;\n";
@@ -1725,6 +1776,8 @@ static void translate_shader(const std::vector<uint32_t>& code, bool isVs, uint3
                 p = e + 1;
             }
         }
+        // ASURA_PSNAN=1 (debugging): a pixel shader colour that is NaN or infinite is drawn magenta
+        if (getenv("ASURA_PSNAN")) src += " if(any(isnan(oC[0])||isinf(oC[0]))) oC[0]=float4(1,0,1,1);\n";
         src += " POut o; o.c0=oC[0]; o.c1=oC[1]; o.c2=oC[2]; o.c3=oC[3];";
         if (T.writesDepth) src += " o.d=oDepth;";
         src += " return o; }\n";
@@ -2920,6 +2973,15 @@ static void qte_note_texture(uint32_t base, uint64_t hash, uint32_t fmt, uint32_
         // fight included, uescript.cpp)
         bool story_qteskip(); bool map_is_ep22();
         if (std::find(std::begin(kChoice), std::end(kChoice), h) != std::end(kChoice) && (story_choice_recent1s() || (story_qteskip() && map_is_ep22()))) g_hideDraw = true;
+        // Every episode's combat prompts (the medallion over an enemy, Y or B), which Story Mode presses (xam.cpp): the same pictures, and
+        // the press flash and success emblem drawn once it is answered (UI pieces that only ever came with the medallion in 30 of the
+        // user's captures, episodes 7-9: f9_26748, f9_51244, f9_60605...). Not while a QTE Story Mode leaves to the player is up.
+        static const uint32_t kAfter[] = { 0x36CB7551u, 0x1A55482Au, 0x174F53FEu, 0x893BF48Du, 0x6AE087B4u, 0x1E133632u };
+        bool story_manual_recent();
+        if (ui && story_qteskip() && !story_manual_recent()) {
+            if (std::find(std::begin(kChoice), std::end(kChoice), h) != std::end(kChoice)) g_hideDraw = true;
+            else if (combat_prompt_recent() && std::find(std::begin(kAfter), std::end(kAfter), h) != std::end(kAfter)) g_hideDraw = true;
+        }
     }
     // And for 1.5 s after one of episode 22's boss prompts: the boss's own QTEs end in a success or failure emblem (the black splatter at
     // f=28945, the user's run logs\rec_20261122_133826), drawn once the medallion has gone. Subtitles (font pages) stay.
@@ -3388,6 +3450,11 @@ static ID3D11DepthStencilState* get_ds(uint32_t dc, uint32_t sr, uint32_t srbf) 
     d.DepthEnable = (dc >> 1) & 1;
     d.DepthWriteMask = ((dc >> 2) & 1) ? D3D11_DEPTH_WRITE_MASK_ALL : D3D11_DEPTH_WRITE_MASK_ZERO;
     d.DepthFunc = cmp_func((dc >> 4) & 7);
+    {   // ASURA_ZEQUAL=always|ge|le (experiment): depth EQUAL tests (UE3's additive light passes over the base pass) use this instead
+        static const char* kZe = getenv("ASURA_ZEQUAL");
+        if (kZe && d.DepthFunc == D3D11_COMPARISON_EQUAL)
+            d.DepthFunc = !strcmp(kZe, "ge") ? D3D11_COMPARISON_GREATER_EQUAL : !strcmp(kZe, "le") ? D3D11_COMPARISON_LESS_EQUAL : D3D11_COMPARISON_ALWAYS;
+    }
     d.StencilEnable = dc & 1;
     d.StencilReadMask = (sr >> 8) & 0xFF; d.StencilWriteMask = (sr >> 16) & 0xFF;
     d.FrontFace = { sten_op((dc >> 11) & 7), sten_op((dc >> 17) & 7), sten_op((dc >> 14) & 7), cmp_func((dc >> 8) & 7) };
@@ -3580,19 +3647,19 @@ bool quitmenu_picture(int w, int h, std::vector<uint8_t>& rgba, uint64_t& versio
 
 // ---- draw ----
 static bool g_probeQLight = false;                                          // BCR2_PROBEQLIGHT: probe the BCR2_DUMPFRAME range without the draw trace, which changes timing
-struct ProbeQ { ComPtr<ID3D11Texture2D> st; ID3D11Resource* res = nullptr; std::string text; };
+struct ProbeQ { ComPtr<ID3D11Texture2D> st; ID3D11Resource* res = nullptr; std::string text; bool wide = false; };
 static std::vector<ProbeQ> g_probeQ;
 static void probeq_report() {
-    std::map<ID3D11Resource*, uint32_t> last;
+    std::map<ID3D11Resource*, uint64_t> last;
     size_t n = 0;
     for (auto& q : g_probeQ) {
         n++;
         D3D11_MAPPED_SUBRESOURCE ms;
         if (FAILED(g_ctx->Map(q.st.Get(), 0, D3D11_MAP_READ, 0, &ms))) continue;
-        uint32_t v = *(uint32_t*)ms.pData; g_ctx->Unmap(q.st.Get(), 0);
+        uint64_t v = q.wide ? *(uint64_t*)ms.pData : *(uint32_t*)ms.pData; g_ctx->Unmap(q.st.Get(), 0);
         auto it = last.find(q.res);
         if (it == last.end() || it->second != v)
-            fprintf(stderr, "[probeq] draw#%zu rt=%p %08X -> %08X %s\n", n, q.res, it == last.end() ? 0u : it->second, v, q.text.c_str());
+            fprintf(stderr, "[probeq] draw#%zu rt=%p %08llX -> %08llX %s\n", n, q.res, it == last.end() ? 0ull : (unsigned long long)it->second, (unsigned long long)v, q.text.c_str());
         last[q.res] = v;
     }
     fprintf(stderr, "[probeq] %zu draws read\n", g_probeQ.size());
@@ -4685,7 +4752,19 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
             static uint64_t lastF = ~0ull; static int idx = 0;
             if (g_frame != lastF) { lastF = g_frame; idx = 0; }
             std::string s = S("[constlog] f=%llu i=%d vs=%08X n=%u vf=%08X", (unsigned long long)g_frame, idx++, (uint32_t)(vs->hash >> 32), num, g_regs[R_FETCH + 95 * 2] & ~3u);
-            for (int k = 256; k <= 285; k++) s += S(" c%d=%.4g,%.4g,%.4g,%.4g", k, reg_f(R_CONST + k * 4), reg_f(R_CONST + k * 4 + 1), reg_f(R_CONST + k * 4 + 2), reg_f(R_CONST + k * 4 + 3));
+            for (int k = 256; k <= 285; k++) s += S(" c%d=%.7g,%.7g,%.7g,%.7g", k, reg_f(R_CONST + k * 4), reg_f(R_CONST + k * 4 + 1), reg_f(R_CONST + k * 4 + 2), reg_f(R_CONST + k * 4 + 3));
+            fprintf(stderr, "%s\n", s.c_str());
+        }
+    }
+    {   // ASURA_VCONSTLOG=<vs hash, 8 digits>: the first draw of each frame with that vertex shader logs vertex constants c0-c11 (camera matrices).
+        // With ":all" after the hash, every draw with it does, with its index count and vertex buffer (an object's world transform is in c5-c9).
+        static const char* kVl = getenv("ASURA_VCONSTLOG");
+        static const bool kVlAll = kVl && strstr(kVl, ":all");
+        static uint64_t lastF = ~0ull;
+        if (kVl && (kVlAll || g_frame != lastF) && S("%016llX", (unsigned long long)vs->hash).compare(0, 8, kVl, 8) == 0) {
+            lastF = g_frame;
+            std::string s = S("[vconstlog] f=%llu n=%u vf=%08X", (unsigned long long)g_frame, num, g_regs[R_FETCH + 95 * 2] & ~3u);
+            for (int k = 0; k < 12; k++) s += S(" c%d=%.9g,%.9g,%.9g,%.9g", k, reg_f(R_CONST + k * 4), reg_f(R_CONST + k * 4 + 1), reg_f(R_CONST + k * 4 + 2), reg_f(R_CONST + k * 4 + 3));
             fprintf(stderr, "%s\n", s.c_str());
         }
     }
@@ -5051,7 +5130,7 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
         for (int i = 0; i < 4; i++) cb.tfsw[u.slot * 4 + i] = (sw >> (3 * i)) & 7;
         for (int i = 0; i < 4; i++) cb.tfsg[u.slot * 4 + i] = (tf[0] >> (2 + i * 2)) & 3;
         cb.tfp[u.slot * 4 + 2] = (float)std::ldexp(1.0, sext((tf[3] >> 13) & 63, 6));
-        cb.tfi[u.slot * 4] = 1.0f / w; cb.tfi[u.slot * 4 + 1] = 1.0f / h;
+        cb.tfi[u.slot * 4] = 1.0f / w; cb.tfi[u.slot * 4 + 1] = 1.0f / h; cb.tfi[u.slot * 4 + 2] = 0.0f;
         cb.tfi[u.slot * 4 + 3] = (fmt >= 24 && fmt <= 26) ? 1.0f : (fmt >= 27 && fmt <= 32) ? 3.0f : 0.0f;   // 16-bit decode in texfix
         ID3D11SamplerState* smp = get_sampler(tf, u);
         samps[u.slot] = smp;
@@ -5101,7 +5180,18 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
             if (dim == 2) { w = (tf[2] & 0x7FF) + 1; h = ((tf[2] >> 11) & 0x7FF) + 1; depth = (tf[2] >> 22) + 1; }   // 3D
             else if (dim == 1) depth = ((tf[2] >> 26) & 63) + 1;                                                      // 2D, stacked
             cb.tfp[u.slot * 4] = (float)w / sf->w; cb.tfp[u.slot * 4 + 1] = (float)h / sf->h;
-            cb.tfi[u.slot * 4] = 1.0f / w; cb.tfi[u.slot * 4 + 1] = 1.0f / h;            if (u.dim == 2) {                                               // slices one under another, 32-row aligned
+            cb.tfi[u.slot * 4] = 1.0f / w; cb.tfi[u.slot * 4 + 1] = 1.0f / h;
+            {   // Shadow maps are rendered at the render scale, but UE3's filter (point taps at texel offsets, blended with getWeights) steps on the
+                // console's texel grid, so above scale 1 shadows kept the console's blockiness. ASURA_SHADOWHIRES=1: the filter steps on the host grid
+                // (taps and weights both follow tfi), giving the scaled map's full detail with a proportionally narrower penumbra. Experimental.
+                static const bool kShadowHi = getenv("ASURA_SHADOWHIRES") && atoi(getenv("ASURA_SHADOWHIRES")) != 0;
+                if (kShadowHi && u.weights && u.dim == 1 && g_resScale > 1) { cb.tfi[u.slot * 4] /= (float)g_resScale; cb.tfi[u.slot * 4 + 1] /= (float)g_resScale; }
+            }
+            {   // magnified reads on the guest grid (the shader's tq/gridlerp branch, emit_tfetch): render scale when magnification is linear
+                const uint32_t mag = u.magf >= 0 ? (uint32_t)u.magf : (tf[3] >> 19) & 3;
+                if (u.dim == 1 && !u.weights && g_resScale > 1 && mag == 1) cb.tfi[u.slot * 4 + 2] = (float)g_resScale;
+            }
+            if (u.dim == 2) {                                               // slices one under another, 32-row aligned
                 cb.tfp[u.slot * 4 + 3] = (float)depth;
                 cb.tfi[u.slot * 4 + 2] = (float)align_up(h, 32) / sf->h;
                 logf_once(S("stk%X", base).c_str(), "3D/stacked fetch of resolved surface %X: %ux%ux%u, fetch dim %u", base, w, h, depth, dim);
@@ -5388,6 +5478,51 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
             res->Release();
         }
     } probe(rtvs[0], rw, rh, 0);
+    struct DepthProbeAfter {                                                // ASURA_DEPTHPROBE="x,y" (host pixels), traced frames: the depth there after each draw
+        ID3D11DepthStencilView* dsv; uint32_t vsh, n;
+        ~DepthProbeAfter() {
+            static const char* e = getenv("ASURA_DEPTHPROBE");
+            if (!e || g_trace <= 1000 || !dsv) return;
+            uint32_t px = 0, py = 0; sscanf(e, "%u,%u", &px, &py);
+            ComPtr<ID3D11Resource> res; dsv->GetResource(&res);
+            D3D11_TEXTURE2D_DESC d; ((ID3D11Texture2D*)res.Get())->GetDesc(&d);
+            if (px >= d.Width || py >= d.Height || d.SampleDesc.Count > 1) return;
+            static std::map<std::tuple<UINT, UINT, int>, ComPtr<ID3D11Texture2D>> st;
+            auto& s = st[{ d.Width, d.Height, (int)d.Format }];
+            D3D11_TEXTURE2D_DESC sd = d; sd.BindFlags = 0; sd.Usage = D3D11_USAGE_STAGING; sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ; sd.MiscFlags = 0;
+            if (!s && FAILED(g_dev->CreateTexture2D(&sd, nullptr, &s))) return;
+            g_ctx->CopyResource(s.Get(), res.Get());
+            D3D11_MAPPED_SUBRESOURCE ms;
+            if (FAILED(g_ctx->Map(s.Get(), 0, D3D11_MAP_READ, 0, &ms))) return;
+            const uint8_t* p = (const uint8_t*)ms.pData + (size_t)py * ms.RowPitch;
+            const bool wide = d.Format == DXGI_FORMAT_R32G8X24_TYPELESS || d.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+            const uint32_t w = wide ? ((const uint32_t*)p)[px * 2] : ((const uint32_t*)p)[px];
+            static const char* kDump = getenv("ASURA_DEPTHPROBEDUMP");          // <vs hash>: also write the target's top 1280x720 after that shader's draws
+            if (kDump && strstr(kDump, S("%08X", vsh).c_str()) && !wide) {
+                const uint32_t W = std::min<uint32_t>(d.Width, 1280), H = std::min<uint32_t>(d.Height, 720);
+                std::vector<uint8_t> img((size_t)W * H * 3);
+                for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) {
+                    const uint32_t v = ((const uint32_t*)((const uint8_t*)ms.pData + (size_t)y * ms.RowPitch))[x] & 0xFFFFFF;
+                    const double z = v / 16777215.0; const uint8_t g = (uint8_t)std::min(255.0, z * 255.0 * 8.0);   // x8: the scene's depths are small
+                    uint8_t* o = &img[((size_t)(H - 1 - y) * W + x) * 3]; o[0] = g; o[1] = g; o[2] = v ? 40 : 0;
+                }
+                const char* dir = getenv("ASURA_SHOTDIR");
+                static int seq = 0;
+                if (FILE* fo = fopen(S("%s\\depth_%08X_f%llu_%d.bmp", dir ? dir : ".", vsh, (unsigned long long)g_frame, seq++).c_str(), "wb")) {
+                    const uint32_t rowB = (W * 3 + 3) & ~3u, sz = 54 + rowB * H;
+                    uint8_t h[54] = { 'B', 'M' }; memcpy(h + 2, &sz, 4); uint32_t off = 54, hs = 40; memcpy(h + 10, &off, 4); memcpy(h + 14, &hs, 4);
+                    int32_t iw = W, ih = H; memcpy(h + 18, &iw, 4); memcpy(h + 22, &ih, 4); uint16_t pl = 1, bpp = 24; memcpy(h + 26, &pl, 2); memcpy(h + 28, &bpp, 2);
+                    fwrite(h, 1, 54, fo); std::vector<uint8_t> row(rowB);
+                    for (uint32_t y = 0; y < H; y++) { memcpy(row.data(), &img[(size_t)y * W * 3], W * 3); fwrite(row.data(), 1, rowB, fo); }
+                    fclose(fo);
+                }
+            }
+            g_ctx->Unmap(s.Get(), 0);
+            float f; memcpy(&f, &w, 4);
+            fprintf(stderr, "[dprobe] f=%llu vs=%08X n=%u tex=%p %ux%u fmt=%d at %u,%u raw=%08X unorm24=%.6f float=%.6g\n", (unsigned long long)g_frame, vsh, n, res.Get(), d.Width, d.Height,
+                    (int)d.Format, px, py, w, (w & 0xFFFFFF) / 16777215.0, f);
+        }
+    } dprobe{ dsv, g_vsHash, num };
     {   // experiment: BCR2_SKIPVS=<hash> leaves out draws using this vertex shader, to test what depends on them
         static const char* kSkip = getenv("ASURA_SKIPVS");
         if (kSkip && S("%016llX", (unsigned long long)vs->hash).compare(0, strlen(kSkip), kSkip) == 0) return;   // a prefix is enough (the draw ring shows the first 8 digits)
@@ -5415,6 +5550,16 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
     if (drawVbSrv) {                                                       // read from an older ring: its "finished" mark moves after this draw
         for (int i = 0; i < g_vbRingCount; i++)
             if (g_vbSrvs[i].Get() == drawVbSrv && i != g_vbIndex) { g_ctx->End(g_vbDone[i].Get()); g_vbUsed[i] = true; }
+    }
+    {   // ASURA_STATELOG=<vs hash, 8 digits>[,<vs hash>...] (debug, after ASURA_SHOTAFTERFILE's file opens): each draw with those vertex shaders and
+        // its render-target and depth state, to see which buffers a pass tests and writes
+        static const char* kSl = getenv("ASURA_STATELOG");
+        extern std::atomic<int64_t> g_shotFileFrame;
+        if (kSl && g_shotFileFrame.load() >= 0 && strstr(kSl, S("%08X", (unsigned)g_vsHash).c_str()))
+            fprintf(stderr, "[statelog] f=%llu vs=%08X ps=%016llX n=%u surf=%08X col=%08X col1=%08X depth=%08X zctl=%08X mask=%08X blend0=%08X colctl=%08X modectl=%08X stencil=%08X win=%08X-%08X vp=%g,%g vpz=%g,%g pc511=%g,%g,%g,%g\n",
+                    (unsigned long long)g_frame, (unsigned)g_vsHash, (unsigned long long)(ps ? ps->hash : 0), num, g_regs[R_SURFACE_INFO], g_regs[R_COLOR_INFO], g_regs[R_COLOR1_INFO],
+                    g_regs[R_DEPTH_INFO], g_regs[R_DEPTHCONTROL], g_regs[R_COLOR_MASK], g_regs[R_BLEND0], g_regs[R_COLORCONTROL], g_regs[R_MODECONTROL], g_regs[R_STENCIL],
+                    g_regs[R_WINDOW_TL], g_regs[R_WINDOW_BR], reg_f(R_VPORT_XSCALE), reg_f(R_VPORT_XSCALE + 2), reg_f(R_VPORT_XSCALE + 4), reg_f(R_VPORT_XSCALE + 5), reg_f(R_CONST + 511 * 4), reg_f(R_CONST + 511 * 4 + 1), reg_f(R_CONST + 511 * 4 + 2), reg_f(R_CONST + 511 * 4 + 3));
     }
     {   // BCR2_DRAWPRINT=<surface info hex>, with BCR2_PROBEQLIGHT: a fingerprint of each draw to that target, to compare a frame's draws against another frame's
         static const char* kPrint = getenv("ASURA_DRAWPRINT");
@@ -5481,9 +5626,13 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
         uint32_t qx = 0, qy = 0; sscanf(kProbeQ, "%u,%u", &qx, &qy);
         ComPtr<ID3D11Resource> res; rtvs[0]->GetResource(&res);
         D3D11_TEXTURE2D_DESC d; ((ID3D11Texture2D*)res.Get())->GetDesc(&d);
-        if (qx < d.Width && qy < d.Height && d.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+        // any single-sampled 4- or 8-byte colour format (the scene targets are not RGBA8), read raw
+        const bool wide = d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT || d.Format == DXGI_FORMAT_R16G16B16A16_UNORM || d.Format == DXGI_FORMAT_R32G32_FLOAT;
+        const bool narrow = d.Format == DXGI_FORMAT_R8G8B8A8_UNORM || d.Format == DXGI_FORMAT_R10G10B10A2_UNORM || d.Format == DXGI_FORMAT_R11G11B10_FLOAT ||
+                            d.Format == DXGI_FORMAT_B8G8R8A8_UNORM || d.Format == DXGI_FORMAT_R16G16_FLOAT || d.Format == DXGI_FORMAT_R32_FLOAT;
+        if (qx < d.Width && qy < d.Height && (wide || narrow) && d.SampleDesc.Count == 1) {
             d.Width = 1; d.Height = 1; d.MipLevels = 1; d.BindFlags = 0; d.Usage = D3D11_USAGE_STAGING; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ; d.MiscFlags = 0;
-            ProbeQ q; q.res = res.Get();
+            ProbeQ q; q.res = res.Get(); q.wide = wide;
             if (SUCCEEDED(g_dev->CreateTexture2D(&d, nullptr, &q.st))) {
                 D3D11_BOX box{ qx, qy, 0, qx + 1, qy + 1, 1 };
                 g_ctx->CopySubresourceRegion(q.st.Get(), 0, 0, 0, 0, res.Get(), 0, &box);
@@ -6248,7 +6397,15 @@ static void shot_ring() {
     static const char* kAtS = getenv("ASURA_SHOTRINGAT");
     static const bool kAtRel = kAtS && kAtS[0] == '+';
     extern std::atomic<int64_t> g_shotFileFrame;
-    const uint64_t kAt = !kAtS ? 0 : !kAtRel ? (uint64_t)_atoi64(kAtS) : g_shotFileFrame.load() >= 0 ? (uint64_t)g_shotFileFrame.load() + (uint64_t)_atoi64(kAtS + 1) : 0;
+    // +<n>s: n seconds (wall clock) after that file opens, for cinematics, which follow real time while frame rates differ between runs
+    static const bool kAtSec = kAtRel && strchr(kAtS, 's') != nullptr;
+    const uint64_t kAt = !kAtS || kAtSec ? 0 : !kAtRel ? (uint64_t)_atoi64(kAtS) : g_shotFileFrame.load() >= 0 ? (uint64_t)g_shotFileFrame.load() + (uint64_t)_atoi64(kAtS + 1) : 0;
+    bool atSecNow = false;
+    if (kAtSec && g_shotFileFrame.load() >= 0) {
+        static ULONGLONG openMs = 0; static bool fired = false;
+        if (!openMs) openMs = GetTickCount64();
+        if (!fired && GetTickCount64() - openMs >= (ULONGLONG)(atof(kAtS + 1) * 1000.0)) { fired = true; atSecNow = true; }
+    }
     static std::vector<ComPtr<ID3D11Texture2D>> tex; static std::vector<uint64_t> frames; static int next = 0; static uint32_t w = 0, h = 0;
     D3D11_TEXTURE2D_DESC d; g_backTex->GetDesc(&d);
     // Above 1920x1080 each kept frame is scaled down to fit 1920x1080 first: at a 4K output 150 full frames were 5 GB of staging memory
@@ -6315,7 +6472,7 @@ static void shot_ring() {
         frames[next] = g_frame;
         next = (next + 1) % kN;
     }
-    if ((g_ringDump.exchange(false) || (kAt && g_frame == kAt)) && dumpAt == ~0ull) { dumpAt = g_frame + kAfter; fprintf(stderr, "[capture] F9 at frame %llu: saving at frame %llu\n", (unsigned long long)g_frame, (unsigned long long)dumpAt); }
+    if ((g_ringDump.exchange(false) || (kAt && g_frame == kAt) || atSecNow) && dumpAt == ~0ull) { dumpAt = g_frame + kAfter; fprintf(stderr, "[capture] F9 at frame %llu: saving at frame %llu\n", (unsigned long long)g_frame, (unsigned long long)dumpAt); }
     if (g_frame == dumpAt) {
         dumpAt = ~0ull;
         LARGE_INTEGER a, b; QueryPerformanceCounter(&a);
@@ -6451,6 +6608,7 @@ static void write_shot() {
             if (kAf && at >= 0) { inRange = (long long)g_frame >= at + afFrom && (long long)g_frame <= at + afTo; }
             else if (kAf) inRange = false;
         }
+        if (shotfiles_on()) inRange = shotfiles_in_range(g_frame);
         burstDir.clear(); if (!every || (g_frame % every) != 0 || !inRange) return;
     }
     const char* dir = burst ? burstDir.c_str() : envDir;
@@ -6634,7 +6792,15 @@ void physwatch_tick();                  // hooks.cpp (ASURA_PHYSWATCH)
 // ASURA_FINDPAT=<hex bytes, as they sit in guest memory>: in ASURA_SURFLOG's frames, every ASURA_FINDEVERY frames (default 30),
 // each place in committed guest memory holding them, with the 16 bytes that follow. Finds the structures behind a register value.
 void ue_find_dump(const char* cls);                                          // uescript.cpp
+void ue_track_dump();                                                       // uescript.cpp
+void ue_actor_watch(uint64_t frame, uint64_t fileFrame);                     // uescript.cpp
 static void findpat_frame() {
+    ue_actor_watch(g_frame, g_shotFileFrame.load() >= 0 ? (uint64_t)g_shotFileFrame.load() : ~0ull);
+    {   // ASURA_TRACKDUMP=+<frames>: once, that many frames after ASURA_SHOTAFTERFILE's file opened
+        static const char* kTd = getenv("ASURA_TRACKDUMP");
+        static bool done = false;
+        if (kTd && !done && g_shotFileFrame.load() >= 0 && g_frame >= (uint64_t)g_shotFileFrame.load() + (uint64_t)_atoi64(kTd + (kTd[0] == '+'))) { done = true; ue_track_dump(); }
+    }
     {   // ASURA_UEFIND: once, in ASURA_SURFLOG's first frame (or every ASURA_UEFINDEVERY frames in it)
         static const char* kFind = getenv("ASURA_UEFIND");
         static const int kEveryF = getenv("ASURA_UEFINDEVERY") ? atoi(getenv("ASURA_UEFINDEVERY")) : 0;

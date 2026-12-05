@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <vector>
 extern "C" {
@@ -56,10 +57,17 @@ static bool snd_muted(uint64_t h) {
         if (const char* e = getenv("ASURA_MUTESND")) for (const char* p = e; *p;) { char* x; const uint64_t t = _strtoui64(p, &x, 16); if (x == p) break; v.push_back(t); p = (*x == ',') ? x + 1 : x; }
         return v;
     }();
-    if (std::find(kList.begin(), kList.end(), h) == kList.end()) return false;
     bool boss_prompt_recent(); bool story_qteskip(); bool story_mash_recent();
     bool story_choice_recent();
     bool combat_prompt_recent();
+    // The combat prompts' success sound in episodes 2-9 still played (the user, 2026-12-04): it may not be the boss chime. Each sound that
+    // starts around a combat prompt Story Mode answers is logged once, so a test session names it ([snd] near a combat prompt).
+    if (story_qteskip() && combat_prompt_recent()) {
+        static std::mutex m; static std::set<uint64_t> seen;
+        std::lock_guard<std::mutex> lk(m);
+        if (seen.insert(h).second) fprintf(stderr, "[snd] near a combat prompt: %016llX%s\n", (unsigned long long)h, std::find(kList.begin(), kList.end(), h) != kList.end() ? " (muted)" : "");
+    }
+    if (std::find(kList.begin(), kList.end(), h) == kList.end()) return false;
     return story_qteskip() && (boss_prompt_recent() || story_mash_recent() || story_choice_recent() || combat_prompt_recent());   // and as a tug of war Story Mode filled ends, and around the X/B choice it answers
 }
 static Ctx g_xma[kContexts];

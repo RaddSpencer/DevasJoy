@@ -462,3 +462,160 @@ PPC_FUNC(sub_8291C430) {
         if (!seen.count(code) || seen[code] != ctx.r3.u32) { seen[code] = ctx.r3.u32; fprintf(stderr, "[qtecode] f=%llu code %u -> bit %d\n", (unsigned long long)gpu_frame_number(), code, (int)ctx.r3.u32); }
     }
 }
+
+// UE3's rotation matrices take sine and cosine from a 16384-entry table (GMath, at 83297C58) indexed by angle >> 2, so every angle
+// snaps to 4 rotator units (0.022 degrees). The camera's rotator also round-trips through such a matrix, so the view turns in steps:
+// in the episode 9 credits shot (a telephoto lens, ~6 degree field) each step moves the picture ~3.5 px at 1080p every few frames,
+// which reads as shimmer on the ships' fine detail. sub_82265830 is FRotationTranslationMatrix(out r3, rotator r4, origin r5);
+// this is the same function with exact sine and cosine. ASURA_TABLETRIG keeps the table; ASURA_TRIGCHECK compares this code,
+// table-driven, against the original on the first calls.
+static float trig_table(int32_t a) { return rdf(0x83297C58u + (uint32_t)(((a >> 2) & 0x3FFF) * 4)); }
+static void rot_trans_matrix(uint8_t* base, uint32_t out, uint32_t rot, uint32_t org, bool table) {
+    const int32_t P = (int32_t)rd32(rot), Y = (int32_t)rd32(rot + 4), R = (int32_t)rd32(rot + 8);
+    auto S = [&](int32_t a) { return table ? trig_table(a) : (float)std::sin(a * (6.283185307179586 / 65536.0)); };
+    auto C = [&](int32_t a) { return table ? trig_table(a + 16384) : (float)std::cos(a * (6.283185307179586 / 65536.0)); };
+    const float SP = S(P), CP = C(P), SY = S(Y), CY = C(Y), SR = S(R), CR = C(R);
+    float m[16];
+    const float crsy = CR * SY, sysp = SY * SP, cpsr = CP * SR, cysp = CY * SP, cycr = CY * CR, crsysp = crsy * SP, sysr = SY * SR;
+    m[0] = CY * CP;  m[1] = CP * SY;  m[2] = SP;  m[3] = 0.0f;
+    m[4] = std::fmaf(cysp, SR, -crsy);  m[5] = std::fmaf(sysp, SR, cycr);  m[6] = -cpsr;  m[7] = 0.0f;
+    m[8] = -std::fmaf(cycr, SP, sysr);  m[9] = std::fmaf(CY, SR, -crsysp);  m[10] = CP * CR;  m[11] = 0.0f;
+    m[12] = rdf(org); m[13] = rdf(org + 4); m[14] = rdf(org + 8); m[15] = 1.0f;
+    for (int k = 0; k < 16; k++) { uint32_t w; memcpy(&w, &m[k], 4); wr32(out + k * 4, w); }
+}
+PPC_FUNC_IMPL(__imp__sub_82265830);
+PPC_FUNC(sub_82265830) {
+    static const bool table = getenv("ASURA_TABLETRIG") != nullptr;
+    static const bool check = getenv("ASURA_TRIGCHECK") != nullptr;
+    if (check) {
+        static std::atomic<int> n{ 0 };
+        if (n.fetch_add(1) < 20000) {
+            const uint32_t out = ctx.r3.u32, rot = ctx.r4.u32, org = ctx.r5.u32;
+            __imp__sub_82265830(ctx, base);
+            uint32_t ref[16]; for (int k = 0; k < 16; k++) ref[k] = rd32(out + k * 4);
+            rot_trans_matrix(base, out, rot, org, true);
+            static std::atomic<int> bad{ 0 };
+            for (int k = 0; k < 16; k++) if (rd32(out + k * 4) != ref[k] && bad.fetch_add(1) < 20)
+                fprintf(stderr, "[trigcheck] element %d: original %08X, ours %08X (rot %d,%d,%d)\n", k, ref[k], rd32(out + k * 4), (int)rd32(rot), (int)rd32(rot + 4), (int)rd32(rot + 8));
+            if (n.load() == 20000) fprintf(stderr, "[trigcheck] 20000 calls compared, %d mismatching elements\n", bad.load());
+            for (int k = 0; k < 16; k++) wr32(out + k * 4, ref[k]);
+            return;
+        }
+    }
+    rot_trans_matrix(base, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, table);
+}// sub_82301B68 is FInverseRotationMatrix(out r3, rotator r4), the view rotation: Yaw(-yaw) * Pitch(-pitch) * Roll(-roll), the
+// original multiplying the three with VMX. Exact sine and cosine as above; ASURA_TRIGCHECK compares the table-driven version.
+static void inv_rot_matrix(uint32_t out, uint32_t rot, bool table) {
+    const int32_t P = (int32_t)rd32(rot), Y = (int32_t)rd32(rot + 4), R = (int32_t)rd32(rot + 8);
+    auto S = [&](int32_t a) -> double { return table ? trig_table(a) : std::sin(a * (6.283185307179586 / 65536.0)); };
+    auto C = [&](int32_t a) -> double { return table ? trig_table(a + 16384) : std::cos(a * (6.283185307179586 / 65536.0)); };
+    const double SP = S(P), CP = C(P), SY = S(Y), CY = C(Y), SR = S(R), CR = C(R);
+    const double Ym[4][4] = { { CY, -SY, 0, 0 }, { SY, CY, 0, 0 }, { 0, 0, 1, 0 }, { 0, 0, 0, 1 } };
+    const double Pm[4][4] = { { CP, 0, -SP, 0 }, { 0, 1, 0, 0 }, { SP, 0, CP, 0 }, { 0, 0, 0, 1 } };
+    const double Rm[4][4] = { { 1, 0, 0, 0 }, { 0, CR, SR, 0 }, { 0, -SR, CR, 0 }, { 0, 0, 0, 1 } };
+    double T[4][4], M[4][4];
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { T[i][j] = 0; for (int k = 0; k < 4; k++) T[i][j] += Ym[i][k] * Pm[k][j]; }
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { M[i][j] = 0; for (int k = 0; k < 4; k++) M[i][j] += T[i][k] * Rm[k][j]; }
+    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { float v = (float)M[i][j]; uint32_t w; memcpy(&w, &v, 4); wr32(out + (i * 4 + j) * 4, w); }
+}
+PPC_FUNC_IMPL(__imp__sub_82301B68);
+PPC_FUNC(sub_82301B68) {
+    static const bool table = getenv("ASURA_TABLETRIG") != nullptr;
+    static const bool check = getenv("ASURA_TRIGCHECK") != nullptr;
+    if (check) {
+        static std::atomic<int> n{ 0 };
+        if (n.fetch_add(1) < 5000) {
+            const uint32_t out = ctx.r3.u32, rot = ctx.r4.u32;
+            __imp__sub_82301B68(ctx, base);
+            float ref[16]; for (int k = 0; k < 16; k++) ref[k] = rdf(out + k * 4);
+            inv_rot_matrix(out, rot, true);
+            static std::atomic<int> bad{ 0 };
+            for (int k = 0; k < 16; k++) if (std::fabs(rdf(out + k * 4) - ref[k]) > 2e-6f && bad.fetch_add(1) < 20)
+                fprintf(stderr, "[trigcheck] inverse element %d: original %.9g, ours %.9g (rot %d,%d,%d)\n", k, ref[k], rdf(out + k * 4), (int)rd32(rot), (int)rd32(rot + 4), (int)rd32(rot + 8));
+            if (n.load() == 5000) fprintf(stderr, "[trigcheck] inverse: 5000 calls compared, %d elements off by more than 2e-6\n", bad.load());
+            for (int k = 0; k < 16; k++) { uint32_t w; memcpy(&w, &ref[k], 4); wr32(out + k * 4, w); }
+            return;
+        }
+    }
+    inv_rot_matrix(ctx.r3.u32, ctx.r4.u32, table);
+}
+
+// ASURA_VISLOG (debug): Matinee visibility changes (InterpTrackVisibility's key handler, sub_824F7D98: UpdateTrack is vtable slot 85,
+// sub_824E7ED0, which calls slot 87), with the frame, the track position and the actor's name and Location; each movement track's
+// keys once (below); and the holds over baked cuts. Movement tracks do nothing in UpdateTrack here (slot 87 is empty): their actors
+// (Physics 7, PHYS_Interpolating) move in their own tick, through GetLocationAtTime (slot 102, sub_824EC130).
+bool ue_track_actor(uint32_t trInst, uint32_t& actor, std::string& name, float loc[3], int& hidden);   // uescript.cpp
+uint64_t xma_log_frame();                                                                              // xenos.cpp
+static std::string SF(const char* fmt, ...) { char buf[1024]; va_list a; va_start(a, fmt); vsnprintf(buf, sizeof(buf), fmt, a); va_end(a); return buf; }
+static const bool kVisLog = getenv("ASURA_VISLOG") != nullptr;
+PPC_FUNC_IMPL(__imp__sub_824F7D98);
+PPC_FUNC(sub_824F7D98) {
+    if (!kVisLog) { __imp__sub_824F7D98(ctx, base); return; }
+    const uint32_t tr = ctx.r5.u32; const float pos = (float)ctx.f1.f64, last = rdf(tr + 64); const uint32_t jump = ctx.r6.u32, lr = (uint32_t)ctx.lr;
+    uint32_t a = 0; std::string n; float l0[3] = {}, l1[3] = {}; int h0 = -1, h1 = -1;
+    const bool ok = ue_track_actor(tr, a, n, l0, h0);
+    __imp__sub_824F7D98(ctx, base);
+    if (ok) ue_track_actor(tr, a, n, l1, h1);
+    if (ok && h0 != h1)
+        fprintf(stderr, "[vislog] f=%llu vis %s %s pos %.4f last %.4f jump %u lr %08X at (%.0f,%.0f,%.0f)\n", (unsigned long long)xma_log_frame(), n.c_str(),
+                h1 ? "HIDE" : "SHOW", pos, last, jump, lr, l1[0], l1[1], l1[2]);
+}
+// Cutscene cuts in baked movement. The cinematics' InterpTrackMove curves are baked at 30 keys a second (episode 1's opening: 450 keys
+// over 15 s, one every 1/30 s), and an actor that must be somewhere else in the next shot jumps there between two adjacent keys: the
+// cutscene ships fly-bys are set up that way. At 30 fps the game samples on (or very near) the keys and never sees the jump; at 60 fps
+// every other frame falls halfway between two keys, so the ship is drawn for one frame at a point between its two places (and turned
+// partway), in view of the shot: the one-frame phantom ships (capture f9_5104, frames 4989 and 5029). When the time falls
+// inside a one-key interval whose step (position, or rotation) is far larger than the steps before and after it, this holds the
+// earlier key, as 30 fps does. Off with ASURA_NOMATINEEHOLD.
+static float key_step(uint32_t pts, uint32_t i, bool rot) {
+    const uint32_t a = pts + i * 44 + 4, b = a + 44;
+    if (!rot) { const float dx = rdf(b) - rdf(a), dy = rdf(b + 4) - rdf(a + 4), dz = rdf(b + 8) - rdf(a + 8); return sqrtf(dx * dx + dy * dy + dz * dz); }
+    float m = 0;
+    for (int k = 0; k < 3; k++) { float d = fabsf(fmodf(rdf(b + k * 4) - rdf(a + k * 4), 360.0f)); if (d > 180.0f) d = 360.0f - d; m = std::max(m, d); }
+    return m;
+}
+static bool key_cut(uint32_t pts, uint32_t num, uint32_t i, bool rot) {      // is the step from key i to i + 1 a jump?
+    const float s = key_step(pts, i, rot), minJump = rot ? 20.0f : 1000.0f;
+    if (s < minJump) return false;
+    const float before = i > 0 ? key_step(pts, i - 1, rot) : 0.0f, after = i + 2 < num ? key_step(pts, i + 1, rot) : 0.0f;
+    return s > 3.0f * std::max(before, after);
+}
+static void matinee_hold_cut(PPCContext& ctx) {
+    static const bool kOff = getenv("ASURA_NOMATINEEHOLD") != nullptr;
+    if (kOff) return;
+    const uint32_t tr = ctx.r3.u32;
+    const float t = (float)ctx.f1.f64;
+    for (int track = 0; track < 2; track++) {                                // PosTrack, then EulerTrack
+        const uint32_t pts = rd32(tr + 104 + track * 16), num = rd32(tr + 108 + track * 16);
+        if (num < 2 || num > 100000 || !pts) continue;
+        uint32_t lo = 0, hi = num - 1;                                       // the last key at or before t
+        if (t <= rdf(pts) || t >= rdf(pts + hi * 44)) continue;
+        while (hi - lo > 1) { const uint32_t mid = (lo + hi) / 2; if (rdf(pts + mid * 44) <= t) lo = mid; else hi = mid; }
+        const float k0 = rdf(pts + lo * 44), k1 = rdf(pts + hi * 44);
+        if (t <= k0 || k1 - k0 > 0.05f || !key_cut(pts, num, lo, track == 1)) continue;
+        if (kVisLog) fprintf(stderr, "[vislog] f=%llu hold track %08X %s jump: time %.4f -> key %.4f (next %.4f)\n", (unsigned long long)xma_log_frame(), tr,
+                             track ? "rotation" : "position", t, k0, k1);
+        ctx.f1.f64 = k0;
+        return;
+    }
+}
+// InterpTrackMove::GetLocationAtTime (vtable slot 102): r3 track, r4 track instance, f1 time. ASURA_VISLOG: each track's position keys
+// once (PosTrack points at +104, count +108, 44 bytes each: time, value, tangents, mode), with the actor.
+PPC_FUNC_IMPL(__imp__sub_824EC130);
+PPC_FUNC(sub_824EC130) {
+    if (kVisLog) {
+        static std::map<uint32_t, int> seen;
+        const uint32_t tr = ctx.r3.u32;
+        if (!seen.count(tr)) {
+            seen[tr] = 1;
+            uint32_t a = 0; std::string n; float l[3]; int h;
+            if (!ue_track_actor(ctx.r4.u32, a, n, l, h)) n = "?";
+            const uint32_t pts = rd32(tr + 104), num = rd32(tr + 108);
+            std::string s = SF("[movekeys] f=%llu track %08X actor %s r5=%08X r6=%08X keys %u:", (unsigned long long)xma_log_frame(), tr, n.c_str(), ctx.r5.u32, ctx.r6.u32, num);
+            for (uint32_t i = 0; i < num && i < 40; i++) { const uint32_t p = pts + i * 44; s += SF(" [%.4f (%.0f,%.0f,%.0f) m%u]", rdf(p), rdf(p + 4), rdf(p + 8), rdf(p + 12), g_base[p + 40]); }
+            fprintf(stderr, "%s\n", s.c_str());
+        }
+    }
+    matinee_hold_cut(ctx);
+    __imp__sub_824EC130(ctx, base);
+}

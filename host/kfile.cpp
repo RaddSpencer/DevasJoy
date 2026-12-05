@@ -293,6 +293,7 @@ static void open_file(PPCContext& ctx, uint32_t outH, uint32_t access, uint32_t 
             g_shotFileFrame = (int64_t)xma_log_frame();
             LOG("[shot] %s opened at frame %llu: capturing relative to it\n", name.c_str(), (unsigned long long)xma_log_frame());
         }
+        void shotfiles_note_open(const std::string& name); shotfiles_note_open(name);   // ASURA_SHOTFILES (xenos.cpp)
     }
     ctx.r3.u64 = STATUS_SUCCESS;
 }

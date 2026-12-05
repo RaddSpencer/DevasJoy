@@ -318,6 +318,11 @@ static void XamInputGetState_(PPCContext& ctx, uint8_t*) {
         uint16_t b = ((t / 70) & 1) ? 0x2000 : 0;                           // B
         if ((t % 1200) < 100) b |= 0x8000;                                  // Y
         if ((t % 3000) < 1500) b |= 0x4000;                                 // X held: rapid fire in the shooting stretches
+        // LB held (lock-on): the forward stick then walks toward the locked enemy. Without it the autopilot could stand attacking a wall
+        // while the enemies hit it from a distance (the user, episode 9). Let go for 0.2 s every 2 s, so a new target is taken once one
+        // dies. ASURA_AUTOPILOTNOLB=1: no lock-on.
+        static const bool kNoLb = getenv("ASURA_AUTOPILOTNOLB") != nullptr;
+        if (!kNoLb && (t % 2000) >= 200) b |= 0x0100;                       // LB
         // ASURA_AUTOSKIP=<frame>: also tap Back (skips cinematics without QTEs) about once a second until that game frame, so the scene to
         // look at plays normally. While the next part still loads the game shows a "no fast forward" sign and ignores it; a later tap gets in.
         static const uint64_t kSkipUntil = getenv("ASURA_AUTOSKIP") ? _strtoui64(getenv("ASURA_AUTOSKIP"), nullptr, 10) : 0;

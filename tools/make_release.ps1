@@ -37,7 +37,9 @@ if ($dirty) {
 if (-not $NoBuild) {
     # stamp the version for this build only (host\version.h); removed again afterwards so ordinary builds say "dev"
     $stamp = Join-Path $repo 'host\generated\build_version.h'
-    "// written by tools\make_release.ps1; removed after the release build`n#define ASURA_VERSION `"$Version`"`n#define ASURA_COMMIT `"$commit`"" |
+    # ASURA_VERSION_NUM: the numbers for the programs' version information (version.rc), e.g. 0.1.0-beta.3 -> 0,1,0,3
+    $nums = @([regex]::Matches($Version, '\d+') | ForEach-Object { $_.Value } | Select-Object -First 4); while ($nums.Count -lt 4) { $nums += '0' }
+    "// written by tools\make_release.ps1; removed after the release build`n#define ASURA_VERSION `"$Version`"`n#define ASURA_COMMIT `"$commit`"`n#define ASURA_VERSION_NUM $($nums -join ',')" |
         Set-Content -Encoding ascii $stamp
     # version.h includes the stamp only if it exists, which Ninja's dependency lists don't see: touch version.h so everything using it rebuilds,
     # now and again after the stamp is gone
@@ -206,3 +208,20 @@ $size = (Get-ChildItem $Out -Recurse -File | Where-Object { $_.FullName -notmatc
 "Folder: $Out ($([math]::Round($size / 1MB)) MB)"
 "Zip:    $zip ($([math]::Round((Get-Item $zip).Length / 1MB)) MB)"
 "SHA-256 $sha"
+
+# Antivirus check before publishing (beta 3 drew 8 of 58 VirusTotal engines, generic machine-learning verdicts, as unsigned programs with no
+# version information): every program must carry its version information, and Microsoft Defender scans the folder and the zip. Then upload
+# the zip to https://www.virustotal.com before posting it; any engine still flagging it can be sent a false-positive report (Bitdefender's
+# engine is behind ALYac, Emsisoft, GData, VIPRE and Arcabit: https://www.bitdefender.com/consumer/support/answer/29358/).
+foreach ($e in 'asura.exe', 'asura_launcher.exe', 'asura_setup.exe') {
+    $vi = (Get-Item "$Out\$e").VersionInfo
+    if ($vi.ProductVersion -ne $Version -or -not $vi.FileDescription) { throw "$e has no version information for $Version (version.rc)" }
+}
+$mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+if (Test-Path $mp) {
+    foreach ($target in $Out, $zip) {
+        $r = & $mp -Scan -ScanType 3 -File $target -DisableRemediation 2>&1 | Out-String
+        if ($LASTEXITCODE -eq 2) { throw "Microsoft Defender flagged ${target}:`n$r" }
+        "Defender: $target clean"
+    }
+} else { "Defender's MpCmdRun.exe not found: scan the zip yourself before publishing" }

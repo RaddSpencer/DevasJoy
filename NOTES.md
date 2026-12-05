@@ -935,3 +935,134 @@ F9 after a visual bug saves the last 150 frames (pictures and draw lists) to `ho
 compiles) with the 25 worst, [gpuprof] windows above 90% of the frame budget with their top passes, video memory, MSAA use, and the
 session's F9 folders. On the episode 1 MSAA replay it showed 57 late frames, 49 of them in the game's own code at loads; the worst is
 a 1068 ms stall at frame 18459 (game thread), still to look at.
+
+### Episode 7-9 follow-ups (2026-12-04)
+
+- Bloom grid (the user: glows, episode 1's distant explosions): the quarter-size bloom buffer is stored at render scale as scale x scale
+  blocks of near-equal texels, and the hardware's bilinear magnification only blended across the seams between blocks, so a glow
+  ring came out in visible steps (logs\ep1_base frame 9000). Now a linear-magnified read of a render-scale surface (tfi.z = scale,
+  bind_tex) that magnifies on the console (a host pixel covers < 3/4 of a guest texel) is blended on the guest grid with gridlerp,
+  as the console filters it; 1:1 and minifying reads keep the hardware path. Pixel shaders without loops only. `ASURA_MAGHW=1`
+  restores the old filter. Changing the shader text recompiles ~11,700 shaders once (pswarm, about 9 minutes in the background).
+  Checked only by eye on later frames (logs\mag9: smooth beam and explosion glows); replays drift after the change, so no exact A/B.
+- `ASURA_NOLETTERBOX=1` (experimental): cinematics fill the screen. After each Camera.UpdateCamera event (BCPlayerCamera;
+  bConstrainAspectRatio at +0x468, mask 0x40000000) the flag is cleared, so the view keeps the screen's aspect: the same horizontal
+  view, more above and below. logs\ep1_nobars: episode 1's opening cinematic full screen, nothing missing at the edges. Not checked:
+  later cinematics framed tightly for 2.35:1 (crew or set edges may show).
+- `ASURA_SHADOWHIRES=1` (experimental): shadow maps are already rendered at render scale, but UE3's filter (point taps at texel
+  offsets blended with getWeights) steps on the console's texel grid. With the switch, textures read with getWeights get
+  tfi = 1 / (guest size x scale), so taps and weights step on the host grid (TexUse::weights). No breakage seen in logs\ep1_shadow;
+  not yet compared side by side at full output size.
+- Cinematic captures independent of frame drift: `ASURA_SHOTFILES="<file text>:<from>-<to>;..."` saves every frame (with
+  ASURA_SHOTDIR, ASURA_SHOTEVERY=1) in windows counted from each cinematic package's first open; `[shotfiles]` log lines give the
+  frames. Episode 9's run (the user piloting after the recording's first 60 s picked the episode; logs\ep9pilot) used
+  `BC-S080_STE_A0050-0050:0-200;BC-S080_STE_B0090-0090:0-150;BC-S080_STE_B0090-0090:1880-2100;BC-S080_STE_B0130-0131:0-1200`.
+  Autopilot (ASURA_AUTOPILOT) now holds LB (lock-on, let go 0.2 s every 2 s; ASURA_AUTOPILOTNOLB=1 to drop) and raises the Burst
+  gauge to 99% only (the game must fill it itself for the BURST to trigger, the user); it still got stuck in a corner in episode 9.
+- Glass pillar, A0050 (f9_9811): the foreground pillar is blurred for the first frames of the cinematic, then sharp: 15 frames in
+  the user's runs, 3 in an autopilot run, while the "can't skip yet" icon shows. Load-timing dependent, so the game's depth of field
+  settling as the cinematic loads (like 3:35 in episode 1 above), not a renderer error. B0090 (f9_37017): the pillar turns darker
+  and sharper 58 frames after the package opens in both the user's runs (36925 and 25984): scripted, the cinematic's own change.
+- Tube lightning, B0090 (f9_38973): reproduced at 27979 (logs\ep9pilot): for one frame the orb and the part of the lightning
+  behind the tube's glass vanish, cut along the glass edge, while the part outside stays: the glass is drawn over the lightning.
+  Random frames (38853, 38857 in the user's first run). The F9 draw lists don't record enough (no blend/depth state) to tell
+  which draw does it; next step a fuller per-draw record or a traced bad frame.
+- Distant-ship flicker (B0130-0131, f9_59454/59689/60472): reproduced (logs\ep9pilot ~47720): the ships' lit areas change every
+  other frame; the draw lists show their light passes alternating (4 then 2 light constant sets). Not occlusion queries (always
+  answered visible). Open: whether the 60 fps mode causes it (a 30 fps pass through B0130 is the test).
+  30 fps pass done (logs\ep9pilot30; the smoke shot is 28280-28352 there, 47660-47754 in logs\ep9pilot, ~2.6 s both): the
+  every-other-frame detector (alt.ps1) finds no steady alternation on the ships at either rate; its strongest hits are the
+  explosion and beam at the shot's end. The user says it is the ships' textures that flicker, not their lighting, and that it
+  also shows briefly at the start of episode 9 (f9_13273, ships ~13130-13222). Not pinned down by image diffs yet.
+  The user saw it in the 30 fps run too: not the 60 fps mode. The draw lists show the mechanism: in f9_60472 frames alternate
+  1697 / 2736 draws; the long frames add an extra pass over the ships (vs 69987853, 4 passes per mesh) whose slot 0 is the fixed
+  texture 006E8000, while the short frames' ship passes sample the resolved target 0BE31000. Same kind of alternation at the end
+  of A0040-0041 (~570 / ~365 draws, many objects drawn twice on the long frames; f9_9811 9572-9645), irregular rather than
+  strictly every other frame. Occlusion ruled out by test: logs\occ_default, occ_noahead (ASURA_NOZPDAHEAD), occ_real
+  (ASURA_OCCLUSION) all alternate alike (77/76/81 of 240 frames). Repro without piloting: replay + autopilot,
+  ASURA_SHOTAFTERFILE=BC-S080_STE_A0050-0050 ASURA_SHOTRINGAT=+1 (3 minutes).
+  The user: no flicker on real hardware, so it is ours. Traced (logs\occ_trace, ASURA_DUMPFRAME=+400 ASURA_DUMPCOUNT=8 after
+  A0040-0041, frames 6463-6470): a "long" frame holds a second, complete render of the scene first (its own shadows, lighting,
+  ships with the 1x1 default 006E8000 in slot 0), copied into a 960x544 surface resolved to DBCC000; then the main render, the
+  same as in a "short" frame. DBCC000 is not sampled in the traced frames, and one-frame image changes in occ_default do not line
+  up with the short frames, so the skipped extra render may not be what is seen. Guess: a scene capture with a frame-rate limit
+  that our frame timing sometimes fails. Next: the user's F9 capture at the moment the flicker shows (start of episode 9).
+  ASURA_SCRIPTLOG with filter "light": no light toggled by script per tick (Matinee-driven BCDirectionalLightMovable_4..7).
+  The user's capture f9_5762 (episode 9 opening credits, A0020-0021 about 51 s in; circled ship near 440-700,690-940 in the
+  1920x1080 ring): the draw lists are identical frame to frame (1299 draws, same textures, texflip finds nothing), yet the ship's
+  fine detail and its small orange lights shimmer, the frame difference alternating big/small (5661, 5663 big). So it is in how
+  things are sampled or resolved, not in what is drawn. The user's settings: resscale 4, msaa 8, aa 2, texfilter 6 (16x aniso),
+  outres 1440. Next: A/B those settings at this shot.
+  A/B done (logs\sshim_base, sshim_tex0, sshim_aa0, sshim_msaa0, sshim_res1; ASURA_SHOTRINGAT=+53s, the new seconds trigger,
+  catches the shot): no setting changes it. Aligning consecutive frames (scratchpad align.ps1: best quarter-pixel shift, residual)
+  shows the detail itself steady (residual ~1.2-1.5 everywhere) but the whole view moving in jumps: ~2 px up on some frames, ~2 px
+  right on others, ~0 between. The camera matrix (ASURA_VCONSTLOG=32B8D7F0 logs vertex constants c0-c11 once per frame) has
+  pitch and yaw in exact multiples of 4 rotator units (2456, 2452, 2448...). Cause: UE3 takes sine/cosine from GMath's 16384-entry
+  table (83297C58) indexed by angle >> 2, and the camera rotator round-trips through such a matrix, so the view snaps to 4 units
+  (0.022 deg); this shot's telephoto lens (~6 deg vertical field) makes that ~3.5 px at 1080p. The same code runs on the console,
+  where 720p and a softer picture hide it more. Fix (hooks.cpp): FRotationTranslationMatrix sub_82265830 and FInverseRotationMatrix
+  sub_82301B68 (the view rotation) reimplemented with exact sine/cosine; ASURA_TABLETRIG keeps the table, ASURA_TRIGCHECK compares
+  the table-driven reimplementations with the originals (0 mismatches in 20000 / 5000 calls). With it the camera turns 1 unit per
+  frame (logs\vconst_exact) and the ships move evenly (logs\sshim_exact 5330-5346: 0.25-1 px x, 0.5-1.25 px y every frame).
+  Left on the table: FScaleRotationTranslationMatrix sub_8237DC28, the actor LocalToWorld sub_82300840, and inlined lookups
+  (sub_825D87D0, sub_822338A8, sub_82278D70, others), so objects that themselves turn slowly still step.
+  The user, with that build: not fixed (f9_2689, episode 9), and the same in episode 1's first gameplay (f9_5926, Gohma ships:
+  the bumps near their rears). So the camera steps were real but not this. Repro without piloting: replays\play_20261204_185359.txt
+  (test_play.cmd setup), ASURA_SHOTAFTERFILE=BC-S000_L01_BGS_01 ASURA_SHOTRINGAT=+9s (the user's F9 moment; 2 minutes).
+  What flickers: on nearly still ships, bright crescents on the bumps and grey glints in the hull's pores turn on and off for
+  single frames; the worst pixels drop dark for a frame in bursts. Measured as one-frame pops (pixels spiking > 25 luma against both
+  neighbours) in the bottom-left ships (40,780 360x290), median per frame: base 113, ASURA_DEPTH32 82, ASURA_RESSCALE=1 101, 2 116,
+  ASURA_ZEQUAL=always 117 / ge 106 / le 123 (new experiment switch: depth EQUAL passes use that test), c10.xy zeroed
+  (ASURA_FORCECONST=40=0,41=0; c10 = +-1/2560,+-1/1440 alternating per frame) 115. ASURA_PSNAN=1 (new: NaN/inf pixel shader
+  colours drawn magenta): none. Ruled out so far: depth precision, depth-equal light passes, render scale, that alternating
+  constant, NaN/inf. The textures are plain DXT1/DXT5 (traced frame logs\g1_trace). Not yet tried: which draw (shader) makes the
+  pops, shadow-map bias/filtering, dynamic lights from explosions.
+  Tool: scratchpad texflip.ps1 (per-draw texture changes between frames in a draws_*.txt).
+  Isolation, round 2 (2026-12-04): the luma "pops" count above was misleading (it mostly counted the clouds and red embers
+  around the ships, and red changes barely move luma), so the conclusions drawn from it are void. Better tool: scratchpad heat.ps1,
+  a per-pixel map of one-frame change |C_i - (C_i-1 + C_i+1)/2| averaged over 40 ring frames. On the user's f9_5926 it lights up
+  every Gohma (their lava-glow bumps and the grey pores of the hull), while the gold ships stay calm. Each Gohma is three passes
+  over the same 46 meshes: ps 9EAFA85690D4479C (hull band), A9562CEBA5BFDBAA (body), 74FC3FB6579F6B89 (the bumps, a lava
+  material with panning UVs c259/c265/c266, UV distortion from texture 2, specular through log2/exp2). ASURA_TINTPS on all three
+  makes the ships flat and calm, so the flicker is in their shading, not in their edges or in what covers them. All of their
+  textures are small DXT1 (32-128 px). The heat map stays the same with: ASURA_LODBIAS=1, RESSCALE 1, MSAA 0, AA 0, TEXFILTER 0,
+  DEPTH32, c10 jitter zeroed, the lava panners frozen inside 74FC (ASURA_PSREPLACE with the constants as literals), and its
+  distance threshold c275.x forced (logs\g1_lod1, g1_res1, g1_msaa0, g1_aa0, g1_tex0, g1_d32, g1_nojit, g1_freeze, g1_c275).
+  The constants step evenly every frame (ASURA_CONSTLOG for 74FC and A956: panners 1/60 per frame, 46 draws every frame), and the
+  game time is even. So nothing found yet that we do differently: it looks like the shading's own aliasing as the ships drift
+  ~0.25 px a frame. Settled by the user: Xenia shows it too, and so does the game on an Xbox Series X (backward compatibility),
+  so it is the original game's shimmer, not ours; set aside (2026-12-04). The Gohma texture filtering was checked as well
+  (ASURA_FILTERLOG: bilinear, full mip chains). The camera-step fix above (exact trig) stays: those steps were real. ASURA_CONSTLOG now prints 7 significant digits. The ASURA_SLOMO experiment (mftb routed through the host)
+  did not slow the world and is removed.
+
+### Episode 1 opening: one-frame phantom ships and the blur over Asura's face (fixed 2026-12-05)
+
+The user's capture f9_5104 (episode 1's opening cinematic, BC-S000_STE_A0010-0012; replay replays\play_20261204_222923.txt,
+ASURA_SHOTAFTERFILE=BC-S000_STE_A0010-0012 ASURA_SHOTRINGAT=+28s ASURA_SHOTRING=300): ships that show for one frame where none
+should be (4989, 5029), and a smear over Asura's face and shoulder as a ship passes behind him (5040-5041). Two separate causes.
+
+- Phantom ships: the fly-by ships are InterpActors (Physics 7, PHYS_Interpolating) on InterpTrackMove curves baked at 30 keys a
+  second (450 keys over 15 s). Between shots a ship teleports from one key to the next (InterpActor_27: (16473,-1475) to
+  (49893,27109) in one key). At 30 fps the game samples on the keys; at 60 fps every other frame lands halfway, so the ship is
+  drawn once midway along the jump, turned partway, in view of the shot. Fix (hooks.cpp, matinee_hold_cut in a hook of
+  InterpTrackMove::GetLocationAtTime, sub_824EC130, vtable slot 102): when the time falls inside a key interval of at most 0.05 s
+  whose position step (over 1000 units) or rotation step (over 20 degrees) is more than 3x the steps before and after it, the
+  earlier key is used, as at 30 fps. PosTrack points at +104 (count +108), EulerTrack at +120 (count +124), 44 bytes a point.
+  `ASURA_NOMATINEEHOLD=1` turns it off. Checked (logs\p_hold1, p_fix1 against p_ring1): 36 holds in the shot, the extra ships at
+  p_ring1 5013 and 5053 are gone, the ships that belong there stay.
+  How it was found: matinee visibility tracks only toggle emitters here; movement tracks do nothing in UpdateTrack (slot 87 empty)
+  and the actors move in their own tick. ASURA_ACTORWATCH (below) showed the ships jumping in two-frame steps.
+- Face smear: ship velocity written over Asura in UE3's motion blur velocity buffer (vs CFCD27AD, quarter size 640x360,
+  colour 0x658), which is depth-tested (GEQUAL) against a half-size depth built by vs 5F992D23 / ps 33B323845EA49E84 (min of 4
+  full-res depth taps, oDepth) as a rectangle-list draw. Our rectangle-list geometry shader emitted the strip A, C, B, D (C the
+  right-angle corner): its second triangle (C,B,D) left out the quarter of every rectangle between A, D and the centre. So a wedge
+  of that depth stayed 0 (far), from the centre to the right edge, and the ships' velocity drew over Asura there (ASURA_SKIPVS=
+  CFCD27AD removed the smear; ASURA_DEPTHPROBEDUMP showed the wedge). Now C, A, B, D: triangles (C,A,B) and (A,B,D). This applies
+  to every rectangle-list draw the game makes outside the clear and resolve paths (several post-process passes a frame), which
+  all lost that quarter before. Checked (logs\p_fix1 5043-5054): the face stays sharp as the ship passes behind.
+- New debug switches: `ASURA_VISLOG` (Matinee visibility changes, each movement track's keys once, the holds), `ASURA_TRACKDUMP=
+  +<frames>` (every InterpTrack* class with its vtable; ASURA_TRACKDUMPCLASS for other classes), `ASURA_ACTORWATCH=+<frames>,<count>`
+  (every actor's Location, bHidden, Physics, Base changes per frame), `ASURA_STATELOG=<vs hash>[,...]` (render-target, depth and
+  blend state per draw, viewport z, ps c511), `ASURA_DEPTHPROBE=x,y` (in traced frames, the depth value at a host pixel after each
+  draw) with `ASURA_DEPTHPROBEDUMP=<vs hash>` (the depth target's top 1280x720 as a BMP after that shader's draws),
+  `ASURA_VCONSTLOG=<vs>:all` (every draw's c0-c11 with its index count).

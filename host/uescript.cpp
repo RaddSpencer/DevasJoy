@@ -466,9 +466,18 @@ static void player_health(uint32_t self, const char* when) {
         const int vOff = ue_field_offset(cls, "MantraGaugeVal"), xOff = ue_field_offset(cls, "MantraGaugeValMax");
         if (vOff >= 0 && xOff >= 0 && readable(self + vOff, 4) && readable(self + xOff, 4) && rd32(self + vOff) != rd32(self + xOff)) {
             if (kAutopilot) {
-                wr32(self + vOff, rd32(self + xOff));                     // same type as the maximum, int or float
-                static int nl = 0;
-                if (nl++ < 20) fprintf(stderr, "[autopilot] f=%llu Burst gauge filled\n", (unsigned long long)gpu_frame_number());
+                // Raised to 99% only, never written full: the game has to fill the gauge itself through play for the BURST to trigger
+                // properly (the user, 2026-12-04); a hit or two then fills it.
+                const uint32_t rv = rd32(self + vOff), rx = rd32(self + xOff);
+                const bool isInt = rx < 0x10000u;                           // the maximum is 1000: as a float its bits are far above this
+                float cur, mx; if (isInt) { cur = (float)(int32_t)rv; mx = (float)(int32_t)rx; } else { memcpy(&cur, &rv, 4); memcpy(&mx, &rx, 4); }
+                const float want = mx * 0.99f;
+                if (mx > 0 && cur < want) {
+                    uint32_t w; if (isInt) w = (uint32_t)(int32_t)want; else memcpy(&w, &want, 4);
+                    wr32(self + vOff, w);
+                    static int nl = 0;
+                    if (nl++ < 20) fprintf(stderr, "[autopilot] f=%llu Burst gauge raised to 99%%\n", (unsigned long long)gpu_frame_number());
+                }
             } else {
                 // Story Mode's Mantra gauge QTE: filled at once at every poll, but only from 6 s after the QTE (qte_skip), so the punch
                 // exchange plays out first (filled straight away it was over almost as soon as it began: the user, 2026-11-22). Raising
@@ -887,6 +896,30 @@ PPC_FUNC(sub_82260F60) {
     peTimer.mark(1);
     struct HealthAfter { uint32_t self; ~HealthAfter() { player_health(self, "after"); } } healthAfter{tSelf};   // also on every return path
     struct MashFull { uint32_t a; float top; ~MashFull() { if (a) { uint32_t u; memcpy(&u, &top, 4); wr32(a, u); } } } mashFullAfter{mashFull, mashTop};   // the top, after the script
+    // ASURA_NOLETTERBOX=1 (experimental): cinematics fill the screen. UE3's Camera.UpdateCamera event ORs a CameraActor's
+    // bConstrainAspectRatio into the camera's, and the view is then shrunk to that aspect with black bars. The camera's flag is cleared
+    // after the event, so the view keeps the screen's aspect (the same horizontal field of view, more above and below).
+    struct NoLetterbox { uint32_t self = 0; int off = -1; uint32_t mask = 0;
+        ~NoLetterbox() { if (off > 0 && mask) { const uint32_t v = rd32(self + off); if (v & mask) wr32(self + off, v & ~mask); } } } noLetterbox;
+    {
+        static const bool kOn = env_on("ASURA_NOLETTERBOX");
+        if (kOn && readable(tSelf, 0x40)) {
+            static std::map<uint32_t, bool> isUpd;                          // function object -> named UpdateCamera
+            auto ui = isUpd.find(ctx.r4.u32);
+            if (ui == isUpd.end()) ui = isUpd.emplace(ctx.r4.u32, ue_obj_name(ctx.r4.u32) == "UpdateCamera").first;
+            if (ui->second) {
+                static std::map<uint32_t, std::pair<int, uint32_t>> offs;    // class -> bConstrainAspectRatio
+                const uint32_t c = rd32(tSelf + kClassOff);
+                auto oi = offs.find(c);
+                if (oi == offs.end()) {
+                    uint32_t m = 0; const int o = ue_field_offset(c, "bConstrainAspectRatio", &m);
+                    oi = offs.emplace(c, std::make_pair(o, m)).first;
+                    fprintf(stderr, "[letterbox] %s.bConstrainAspectRatio at %d mask %X\n", ue_obj_name(c).c_str(), o, m);
+                }
+                noLetterbox.self = tSelf; noLetterbox.off = oi->second.first; noLetterbox.mask = oi->second.second;
+            }
+        }
+    }
     // The Scaleform movie Story Mode looks after, by class (cached per class object, so this costs a lookup per event, not a name)
     static std::map<uint32_t, int> kinds;                                   // 2 BCGFxUI_Advertise, 0 anything else
     const uint32_t tCls = readable(tSelf, 0x40) ? rd32(tSelf + kClassOff) : 0;
@@ -949,6 +982,46 @@ PPC_FUNC(sub_82260F60) {
 // A property's offset in an object, looked up by name through its class (hooks.cpp); -1 if the class has none.
 int ue_object_field(uint32_t obj, const char* name) { return readable(obj, 0x40) ? ue_field_offset(rd32(obj + kClassOff), name) : -1; }
 
+// ASURA_TRACKDUMP=+<frames> (debug, after ASURA_SHOTAFTERFILE's file opens; xenos.cpp calls this): every object whose class name contains
+// <ASURA_TRACKDUMPCLASS, default "InterpTrack">, counted per class with its vtable, and each such class's first 120 vtable entries
+// (with their parent class's alongside, to see which virtuals a class overrides). For finding Matinee's native track functions.
+void ue_track_dump() {
+    static const char* kSub = getenv("ASURA_TRACKDUMPCLASS") ? getenv("ASURA_TRACKDUMPCLASS") : "InterpTrack";
+    std::unordered_map<uint32_t, int> clsState;                  // class object -> 1 matches, 0 not
+    std::map<std::string, std::pair<uint32_t, int>> perClass;    // class name -> vtable, count
+    std::map<std::string, uint32_t> firstObj;
+    each_region([&](uint64_t off, uint64_t size) {
+        if (off >= 0xA0000000ull) return true;
+        for (uint64_t c = 0; c + 0x40 <= size; c += 0x10000) {
+            const size_t n = (size_t)std::min<uint64_t>(0x10000 + 16, size - c);
+            if (!copy_chunk(off + c, n)) continue;
+            const uint8_t* p = g_chunk.data();
+            for (size_t o = 0; o + 0x38 <= n && o < 0x10000; o += 4) {
+                const uint32_t vt = be32(p + o);
+                if (vt < 0x82000000u || vt >= 0x84000000u) continue;
+                const uint32_t k = be32(p + o + 0x34);
+                if (k < 0x10000 || (k & 3)) continue;
+                auto it = clsState.find(k);
+                if (it == clsState.end()) it = clsState.emplace(k, readable(k, 0x40) && ue_obj_name(k).find(kSub) != std::string::npos ? 1 : 0).first;
+                if (!it->second) continue;
+                const std::string cn = ue_obj_name(k);
+                auto& e = perClass[cn];
+                if (!e.second) { e.first = vt; firstObj[cn] = (uint32_t)(off + c + o); }
+                e.second++;
+            }
+        }
+        return true;
+    });
+    for (auto& kv : perClass) {
+        const uint32_t obj = firstObj[kv.first], cls = rd32(obj + kClassOff), sup = rd32(cls + 0x40);
+        fprintf(stderr, "[trackdump] class %s (super %s) vtable %08X objects %d e.g. %08X %s\n", kv.first.c_str(), readable(sup, 0x40) ? ue_obj_name(sup).c_str() : "?",
+                kv.second.first, kv.second.second, obj, ue_obj_name(obj).c_str());
+        std::string s;
+        for (int i = 0; i < 120; i++) s += S("%s%08X", i % 8 ? " " : S("\n[trackdump]   %3d:", i).c_str(), rd32(kv.second.first + i * 4));
+        fprintf(stderr, "[trackdump] vtable of %s:%s\n", kv.first.c_str(), s.c_str());
+    }
+}
+
 // ASURA_UEFIND=<class name> (debug, called once from xenos.cpp in ASURA_SURFLOG's first frame): every object of that class, found by
 // scanning guest memory for objects (vtable in the game image at +0) whose class (+0x34) has that name, with each float, int and bool
 // property and its offset. ASURA_UEFINDSET=<property>=<float> also writes that float property in each of them.
@@ -1000,5 +1073,106 @@ void ue_find_dump(const char* cls) {
             }
         }
         fprintf(stderr, "%s\n", out.c_str());
+    }
+}
+
+// ASURA_VISLOG (debug, hooks.cpp): a Matinee track instance's actor (its outer, the group instance's GroupActor), with its name, Location
+// and bHidden. False if there is none.
+bool ue_track_actor(uint32_t trInst, uint32_t& actor, std::string& name, float loc[3], int& hidden) {
+    const uint32_t gi = readable(trInst, 0x40) ? rd32(trInst + 0x28) : 0;
+    if (!readable(gi, 0x40)) return false;
+    const int ga = ue_field_offset(rd32(gi + kClassOff), "GroupActor");
+    actor = ga >= 0 ? rd32(gi + ga) : 0;
+    if (!readable(actor, 0x200)) return false;
+    name = ue_obj_name(actor);
+    const uint32_t cls = rd32(actor + kClassOff);
+    const int lo = ue_field_offset(cls, "Location");
+    uint32_t mask = 0; const int ho = ue_field_offset(cls, "bHidden", &mask);
+    for (int i = 0; i < 3; i++) { const uint32_t w = lo >= 0 ? rd32(actor + lo + i * 4) : 0; memcpy(&loc[i], &w, 4); }
+    hidden = ho >= 0 ? ((rd32(actor + ho) & mask) ? 1 : 0) : -1;
+    return true;
+}
+
+// ASURA_ACTORWATCH=+<frames>,<count> (debug, after ASURA_SHOTAFTERFILE's file opens; xenos.cpp calls this each frame): at the first frame,
+// finds every object whose class has a Location property (actors); then for <count> frames logs each actor whose bHidden, Physics or
+// Base changes, or whose Location moves more than 2000 units in a frame, with its name, class and old and new state. The first frame
+// logs every visible actor more than 20000 units from the origin. For finding what shows the cutscene's ships for one frame.
+static int quiet_field(uint32_t cls, const char* name, uint32_t* mask = nullptr) {
+    static std::map<std::pair<uint32_t, std::string>, std::pair<int, uint32_t>> cache;
+    const auto key = std::make_pair(cls, std::string(name));
+    auto it = cache.find(key);
+    if (it == cache.end()) {
+        std::pair<int, uint32_t> r{-1, 0};
+        for (uint32_t c = cls, depth = 0; c && readable(c, 0x48) && depth < 16 && r.first < 0; c = rd32(c + 0x40), depth++)
+            for (uint32_t f = rd32(c + 0x44), n = 0; f && readable(f, 0x60) && n < 2000; f = rd32(f + 0x3C), n++)
+                if (ue_obj_name(f) == name) { r = { (int)rd32(f + 0x54), rd32(f + 0x64) }; break; }
+        if (r.first < 0 || r.first > 0x10000) r = {-1, 0};
+        it = cache.emplace(key, r).first;
+    }
+    if (mask) *mask = it->second.second;
+    return it->second.first;
+}
+void ue_actor_watch(uint64_t frame, uint64_t fileFrame) {
+    static const char* kAw = getenv("ASURA_ACTORWATCH");
+    if (!kAw || fileFrame == ~0ull) return;
+    static long long start = -1, count = 0;
+    if (start < 0) { sscanf(kAw + (kAw[0] == '+'), "%lld,%lld", &start, &count); if (start < 0) start = 0; }
+    if (frame < fileFrame + start || frame >= fileFrame + start + count) return;
+    struct St { float l[3]; int hid, phys; uint32_t baseObj; };
+    struct W { uint32_t obj; int loc, hid, phys, base; uint32_t mask; St last; };
+    static std::vector<W> ws;
+    static bool scanned = false;
+    auto read = [](const W& w) {
+        St s{};
+        for (int i = 0; i < 3; i++) { const uint32_t v = rd32(w.obj + w.loc + i * 4); memcpy(&s.l[i], &v, 4); }
+        s.hid = w.hid >= 0 ? ((rd32(w.obj + w.hid) & w.mask) ? 1 : 0) : -1;
+        s.phys = w.phys >= 0 ? g_base[w.obj + w.phys] : -1;
+        s.baseObj = w.base >= 0 ? rd32(w.obj + w.base) : 0;
+        return s;
+    };
+    auto desc = [](const W& w, const St& s) {
+        return S("%s (%s) at (%.0f,%.0f,%.0f) hidden %d phys %d base %s", ue_obj_name(w.obj).c_str(), ue_class_name(w.obj).c_str(), s.l[0], s.l[1], s.l[2], s.hid, s.phys,
+                 s.baseObj && readable(s.baseObj, 0x40) ? ue_obj_name(s.baseObj).c_str() : "-");
+    };
+    if (!scanned) {
+        scanned = true;
+        std::unordered_map<uint32_t, int> clsLoc;
+        each_region([&](uint64_t off, uint64_t size) {
+            if (off >= 0xA0000000ull) return true;
+            for (uint64_t c = 0; c + 0x40 <= size; c += 0x10000) {
+                const size_t n = (size_t)std::min<uint64_t>(0x10000 + 16, size - c);
+                if (!copy_chunk(off + c, n)) continue;
+                const uint8_t* p = g_chunk.data();
+                for (size_t o = 0; o + 0x38 <= n && o < 0x10000; o += 4) {
+                    const uint32_t vt = be32(p + o);
+                    if (vt < 0x82000000u || vt >= 0x84000000u) continue;
+                    const uint32_t k = be32(p + o + 0x34);
+                    if (k < 0x10000 || (k & 3)) continue;
+                    auto it = clsLoc.find(k);
+                    if (it == clsLoc.end()) it = clsLoc.emplace(k, readable(k, 0x48) && ue_class_name(k) == "Class" ? quiet_field(k, "Location") : -1).first;
+                    if (it->second < 0) continue;
+                    W w{}; w.obj = (uint32_t)(off + c + o); w.loc = it->second;
+                    if (ue_obj_name(w.obj).rfind("Default__", 0) == 0) continue;
+                    w.hid = quiet_field(k, "bHidden", &w.mask); w.phys = quiet_field(k, "Physics"); w.base = quiet_field(k, "Base");
+                    ws.push_back(w);
+                }
+            }
+            return true;
+        });
+        fprintf(stderr, "[actorwatch] f=%llu watching %zu actors\n", (unsigned long long)frame, ws.size());
+        for (auto& w : ws) {
+            w.last = read(w);
+            const float d2 = w.last.l[0] * w.last.l[0] + w.last.l[1] * w.last.l[1] + w.last.l[2] * w.last.l[2];
+            if (w.last.hid == 0 && d2 > 20000.f * 20000.f) fprintf(stderr, "[actorwatch] f=%llu far %s\n", (unsigned long long)frame, desc(w, w.last).c_str());
+        }
+        return;
+    }
+    for (auto& w : ws) {
+        if (!readable(w.obj, 0x40)) continue;
+        const St s = read(w), o = w.last;
+        const float dx = s.l[0] - o.l[0], dy = s.l[1] - o.l[1], dz = s.l[2] - o.l[2];
+        if (s.hid != o.hid || s.phys != o.phys || s.baseObj != o.baseObj || dx * dx + dy * dy + dz * dz > 2000.f * 2000.f)
+            fprintf(stderr, "[actorwatch] f=%llu %s  (was (%.0f,%.0f,%.0f) hidden %d phys %d)\n", (unsigned long long)frame, desc(w, s).c_str(), o.l[0], o.l[1], o.l[2], o.hid, o.phys);
+        w.last = s;
     }
 }
