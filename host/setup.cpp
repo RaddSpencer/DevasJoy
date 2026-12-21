@@ -31,6 +31,7 @@
 #include "tudelta.h"
 #include <compressapi.h>
 #include "version.h"
+#include "prepare.h"
 
 #pragma comment(lib, "bcrypt.lib")
 
@@ -108,6 +109,13 @@ bool file_stat(const std::wstring& p, uint64_t& size, uint64_t& time) {
 std::wstring data_root() {
     std::wstring e = env(L"ASURA_ROOT");
     if (!e.empty()) return e;
+    e = env(L"RECOMPLAUNCHER_DATA");                                         // started by RecompLauncher
+    if (!e.empty()) {
+        for (auto& c : e) if (c == L'/') c = L'\\';
+        while (e.size() > 3 && e.back() == L'\\') e.pop_back();
+        CreateDirectoryW(e.c_str(), nullptr);
+        return e;
+    }
     wchar_t p[MAX_PATH]; GetModuleFileNameW(nullptr, p, MAX_PATH);
     const std::wstring exeDir = parent(p);
     for (const wchar_t* marker : { L"\\game\\disc", L"\\private", L"\\gamefiles" }) {
@@ -740,6 +748,8 @@ bool load_tudelta(std::vector<uint8_t>& out) {
     return ok;
 }
 
+bool make_program(State& st, Progress& pr, std::wstring& log, std::wstring& err);
+
 // Unpacks the verified disc image and makes the updated program from it. log gets a line per step.
 bool unpack_game(State& st, std::wstring& log, std::wstring& err) {
     const std::wstring priv = st.root + L"\\private", game = st.root + L"\\game";
@@ -784,6 +794,12 @@ bool unpack_game(State& st, std::wstring& log, std::wstring& err) {
         if (!MoveFileExW(tmp.c_str(), dir.c_str(), 0)) { err = L"cannot move the disc's files into place"; remove_tree(tmp); return false; }
         log += L"  - game\\disc: " + std::to_wstring(files) + L" files, " + gb(total) + L"\n";
     }
+    return make_program(st, pr, log, err);
+}
+
+// The last two steps, from private\default.xex alone (all that a new version needs when the disc image is gone).
+bool make_program(State& st, Progress& pr, std::wstring& log, std::wstring& err) {
+    const std::wstring priv = st.root + L"\\private";
     // 3. the updated program, made from the disc's own (tudelta.h): the title update itself isn't needed
     std::vector<uint8_t> patched;
     const std::wstring patchedPath = priv + L"\\default_patched.xex";
@@ -940,6 +956,70 @@ int run_unpack(State& st) {
     st.save();
     printf("%sdone in %.0f s\n", utf8(dlc).c_str(), (GetTickCount() - t0) / 1000.0);
     return 0;
+}
+
+// --prepare --game=<disc image> [--dlc1=<package> ... --dlc5=<package>]: RecompLauncher's setup step, started by asura.exe --prepare. Prints
+// "progress <0-1> <text>" lines, "wrong-input <id> <reason>" for a file that isn't the one asked for, and the reason of a failure last. Without
+// --game the game unpacked before is kept (the launcher leaves it out when the player's copy is gone).
+int run_prepare(State& st, const std::vector<std::pair<std::string, std::wstring>>& picks) {
+    static double lo = 0, hi = 0, shown = -1; static std::string text;
+    auto say = [](double v) { v = std::max(v, shown); if (v >= shown + 0.004 || shown < 0) { shown = v; printf("progress %.3f %s\n", v, text.c_str()); fflush(stdout); } };
+    auto part = [&](double a, double b, const char* t) { lo = a; hi = b; text = t; shown = std::max(a, shown); printf("progress %.3f %s\n", shown, t); fflush(stdout); };
+    g_progressHook = [say](uint64_t done, uint64_t total, const std::wstring&, const std::wstring*) {
+        if (done != UINT64_MAX && total > (64ull << 20)) say(lo + (hi - lo) * ((double)done / (double)total));   // the small steps don't move the bar
+        return true;
+    };
+    auto fail = [](const std::string& why) { puts(why.c_str()); fflush(stdout); return 1; };
+    if (st.root.size() > ASURA_MAX_ROOT_LEN)
+        return fail("The game's folder has too long a path (" + std::to_string(st.root.size()) + " characters, at most " + std::to_string(ASURA_MAX_ROOT_LEN) + "): " + utf8(st.root) +
+                    "\nMove the launcher's games folder somewhere shorter, for example C:\\Games.");
+    constexpr double kShare = ASURA_PREPARE_SETUP_SHARE;
+    remove_tree(st.root + L"\\game\\disc.tmp");                             // left by a run that was stopped
+    bool wrong = false;
+    uint64_t dlcTotal = 0;
+    for (const auto& [id, path] : picks) {
+        part(id == "game" ? 0 : kShare * 0.3, id == "game" ? kShare * 0.3 : kShare * 0.4, id == "game" ? "Checking your disc image" : "Checking the DLC");
+        Progress pr(L"", false);
+        std::wstring why;
+        const int i = identify(st, path, &pr, why);
+        if (i >= 0 && (id == "game") == (i == 0)) { if (i) dlcTotal += dlc_installed(st, (size_t)i) ? 0 : kSetupFiles[i].size; continue; }
+        if (i >= 0) why = std::wstring(L"This is ") + kSetupFiles[i].title + L".";
+        else if (id == "game") why = std::wstring(st.found[0].mismatches.empty() ? L"This isn't the World disc image of Asura's Wrath" : L"This disc image is another version, or damaged") + L". Deva's Joy needs the World release, an .iso of exactly 8,738,846,720 bytes.";
+        else why = L"This isn't one of the game's DLC packages (" + why + L").";
+        printf("wrong-input %s %s\n", id.c_str(), utf8(why).c_str()); fflush(stdout);
+        wrong = true;
+    }
+    if (wrong) { st.save(); return 1; }
+    std::wstring log, err;
+    bool did = false;
+    if (!game_unpacked(st)) {
+        did = true;
+        if (st.found[0].status == Status::Verified) {
+            ULARGE_INTEGER avail{};
+            if (!exists(st.root + L"\\game\\disc") && GetDiskFreeSpaceExW(st.root.c_str(), &avail, nullptr, nullptr) && avail.QuadPart < 6400000000ull + dlcTotal)
+                return fail("There isn't enough free space: the game needs " + utf8(gb(6400000000ull + dlcTotal)) + " and the drive has " + utf8(gb(avail.QuadPart)) + ".");
+            part(kShare * 0.4, dlcTotal ? kShare * 0.75 : kShare, "Unpacking the game");
+            if (!unpack_game(st, log, err)) { st.save(); return fail("The game could not be unpacked: " + utf8(err) + "."); }
+        } else {
+            if (!exists(st.root + L"\\game\\disc\\BCGame") || !derived_ok(st, kDefaultXex)) return fail("The game isn't unpacked yet, or its files are incomplete. Choose your disc image, then set up again.");
+            part(kShare * 0.4, kShare, "Preparing the game's program");
+            Progress pr(L"", false);
+            if (!make_program(st, pr, log, err)) { st.save(); return fail("The game's program could not be prepared: " + utf8(err) + "."); }
+        }
+    }
+    int n = 0; for (size_t i = 0; i < kCount; i++) if (is_dlc(i) && st.found[i].status == Status::Verified && !dlc_installed(st, i)) n++;
+    int k = 0;
+    for (size_t i = 0; i < kCount; i++) {
+        if (!is_dlc(i) || st.found[i].status != Status::Verified || dlc_installed(st, i)) continue;
+        did = true;
+        const double from = std::max(shown, kShare * 0.4), step = (kShare - from) / (n - k);
+        part(from, from + step, ("Unpacking " + utf8(kSetupFiles[i].title)).c_str());
+        Progress pr(L"", false);
+        if (!install_dlc(st, i, &pr, err)) { st.save(); return fail(utf8(kSetupFiles[i].title) + " could not be unpacked: " + utf8(err) + "."); }
+        k++;
+    }
+    st.save();
+    return did ? 0 : ASURA_PREPARE_NOTHING_TO_DO;
 }
 
 // --add <file>...: the same without dialogs.
@@ -1383,8 +1463,9 @@ int run_window(State& st) {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    bool prepare = false; for (int a = 1; a < argc; a++) prepare = prepare || !wcscmp(argv[a], L"--prepare");
     // A windowed program: reach the console it was started from (if any) for --check and --hash output.
-    if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+    if (!prepare && AttachConsole(ATTACH_PARENT_PROCESS)) {
         if (GetFileType(GetStdHandle(STD_OUTPUT_HANDLE)) == FILE_TYPE_UNKNOWN) freopen("CONOUT$", "w", stdout);
         if (GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_UNKNOWN) freopen("CONOUT$", "w", stderr);
     }
@@ -1411,8 +1492,18 @@ int wmain(int argc, wchar_t** argv) {
         else if (s == L"--report" && a + 1 < argc) report = argv[++a];
         else if (s == L"--root" && a + 1 < argc) { st.root = argv[++a]; st.sourcesPath = st.root + L"\\game\\sources.ini"; }
     }
-    st.ui = !check && !unpack && adds.empty();
+    st.ui = !check && !unpack && adds.empty() && !prepare;
     st.load();
+    if (prepare) {
+        std::vector<std::pair<std::string, std::wstring>> picks;
+        for (int a = 1; a < argc; a++) {
+            const std::wstring s = argv[a];
+            const size_t eq = s.find(L'=');
+            if (eq == std::wstring::npos || eq < 3 || s.compare(0, 2, L"--") || eq + 1 >= s.size()) continue;
+            picks.push_back({ utf8(s.substr(2, eq - 2)), s.substr(eq + 1) });
+        }
+        return run_prepare(st, picks);
+    }
     int r = unpack ? run_unpack(st)
           : !adds.empty() ? run_add_files(st, adds)
           : check ? run_check(st, folders, drives, report)

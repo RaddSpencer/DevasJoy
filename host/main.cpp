@@ -7,6 +7,8 @@
 //   82000000           the image, then the indirect-call table (8 bytes per code word)
 //   A0000000-BFFFFFFF  physical memory, aliased at C0000000 and E0000000 like the console
 #include "kernel.h"
+#include "achievements.h"
+#include "prepare.h"
 #include "version.h"
 #include "shaderindex.h"
 #include <windows.h>
@@ -154,7 +156,8 @@ void report_problem(const char* kind, const std::string& title, const std::strin
     const std::string dir = data_root() + "\\logs"; CreateDirectoryA(dir.c_str(), nullptr);
     SYSTEMTIME t; GetLocalTime(&t);
     char path[MAX_PATH];
-    snprintf(path, sizeof path, "%s\\%s_%04d-%02d-%02d_%02d-%02d-%02d.txt", dir.c_str(), kind, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    const bool launcher = getenv("RECOMPLAUNCHER") != nullptr;                   // it shows the newest .log itself, and a pad can't close a message box
+    snprintf(path, sizeof path, "%s\\%s_%04d-%02d-%02d_%02d-%02d-%02d.%s", dir.c_str(), kind, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, launcher ? "log" : "txt");
     bool saved = false;
     if (FILE* f = fopen(path, "w")) {
         fprintf(f, "%s\n%s\nversion %s\n", title.c_str(), details.c_str(), ASURA_VERSION_LINE);
@@ -166,7 +169,7 @@ void report_problem(const char* kind, const std::string& title, const std::strin
     msg += saved ? "A report was saved to\n" + std::string(path) + "\n\nPlease send it (and the log, if you ran asura_debug.cmd) with a description of what was happening."
                  : std::string("The report could not be saved.");
     HWND owner = nullptr;
-    MessageBoxA(owner, msg.c_str(), ASURA_TITLE, MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
+    if (!launcher) MessageBoxA(owner, msg.c_str(), ASURA_TITLE, MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
     TerminateProcess(GetCurrentProcess(), 3);
 }
 
@@ -175,7 +178,43 @@ static std::vector<char> read_file(const std::string& p) {
     return std::vector<char>((std::istreambuf_iterator<char>(f)), {});
 }
 
+// --prepare --game=<disc image> [--dlc1=<package> ... --dlc5=]: RecompLauncher's setup step (recomplauncher.json), without a window. The setup
+// program unpacks the game into the data folder, then this builds the shader index, so the first start only compiles. Both report on stdout,
+// as "progress <0-1> <text>" lines; on a failure the reason comes last.
+static int run_prepare() {
+    setvbuf(stdout, nullptr, _IONBF, 0);
+    wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring setup = exe; setup = setup.substr(0, setup.find_last_of(L'\\')) + L"\\asura_setup.exe";
+    int n = 0; LPWSTR* a = CommandLineToArgvW(GetCommandLineW(), &n);
+    std::wstring cmd = L"\"" + setup + L"\"";
+    for (int i = 1; a && i < n; i++) cmd += std::wstring(L" \"") + a[i] + L"\"";   // paths and flags only: no quotes inside to escape
+    STARTUPINFOW si{}; si.cb = sizeof si; si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE); si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE); si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    for (HANDLE h : { si.hStdOutput, si.hStdError }) if (h) SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(setup.c_str(), &cmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        printf("asura_setup.exe can't be started (error %lu). It should be beside asura.exe: install the release again.\n", GetLastError());
+        return 1;
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    if (code != 0 && code != ASURA_PREPARE_NOTHING_TO_DO) return (int)code;
+    const std::string out = data_root() + "\\cache";
+    if (shaderindex_load(out)) { puts(code ? "progress 1 Already built" : "progress 1 Done"); return 0; }
+    CreateDirectoryA(out.c_str(), nullptr);
+    int last = -1;
+    const bool ok = shaderindex_build(data_root() + "\\game\\disc\\BCGame\\CookedXbox360", out, [&](int done, int total) {
+        const int pct = total ? done * 100 / total : 100;
+        if (pct != last) { last = pct; printf("progress %.3f Reading shaders from the game files\n", ASURA_PREPARE_SETUP_SHARE + (1 - ASURA_PREPARE_SETUP_SHARE) * pct / 100.0); }
+    });
+    if (!ok || !shaderindex_load(out)) { puts("The shaders could not be read from the game files. Is the disk full?"); return 1; }
+    puts("progress 1 Done");
+    return 0;
+}
+
 int main(int argc, char** argv) {
+    for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--prepare")) return run_prepare();   // before the console: its output is read by the launcher
     // The exe is a windowed (GUI) program, so no console window opens when the game is started. Run from a terminal, it prints into
     // that terminal (the tool modes below report there); ASURA_CONSOLE=1 opens a console of its own. With --log, the log goes to a file.
     if (getenv("ASURA_CONSOLE") ? AllocConsole() : AttachConsole(ATTACH_PARENT_PROCESS)) {
@@ -340,6 +379,14 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--log")) g_logging = true;
+    // How the window starts: --fullscreen (borderless) or --windowed, else full screen from RecompLauncher's big-picture mode, else a window.
+    // ASURA_DISPLAY set by hand wins.
+    if (!getenv("ASURA_DISPLAY")) {
+        const char* mode = getenv("RECOMPLAUNCHER_MODE");
+        bool full = mode && !strcmp(mode, "bigpicture");
+        for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--fullscreen")) full = true; else if (!strcmp(argv[i], "--windowed")) full = false;
+        if (full) _putenv_s("ASURA_DISPLAY", "borderless");
+    }
     if (getenv("ASURA_LOG")) g_logging = true;
     if (g_logging) {
         std::string dir = data_root() + "\\logs"; CreateDirectoryA(dir.c_str(), nullptr);
@@ -368,6 +415,7 @@ int main(int argc, char** argv) {
     std::vector<char> image = read_file(root + "\\private\\image.bin"), xex = read_file(root + "\\private\\default_patched.xex");
     if (image.size() < PPC_IMAGE_SIZE || xex.size() < 0x1000 || memcmp(xex.data(), "XEX2", 4)) {
         fprintf(stderr, "missing or short private\\image.bin / private\\default_patched.xex under %s\n", root.c_str());
+        if (getenv("RECOMPLAUNCHER")) return 4;                              // recomplauncher.json's exit_codes says what to do
         // Not set up yet: open setup (asura_setup.exe beside this exe), which unpacks the player's game files here and can start the game after.
         char exe[MAX_PATH]; GetModuleFileNameA(nullptr, exe, MAX_PATH);
         std::string setup = exe; setup = setup.substr(0, setup.find_last_of('\\')) + "\\asura_setup.exe";
@@ -430,6 +478,7 @@ int main(int argc, char** argv) {
     register_audio_imports();
     register_xma_imports();
     kernel_init_variables();
+    ach_init();                                                              // achievements.cpp
     monitor_start();
     LOG("[main] data root %s, %zu import records\n", root.c_str(), ni);
 

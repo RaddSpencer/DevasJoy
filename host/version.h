@@ -1,8 +1,10 @@
-// Build identification. tools\make_release.ps1 writes generated\build_version.h (ASURA_VERSION, ASURA_COMMIT) for a release build and removes it
+// Build identification. tools\make_release.ps1 writes generated\build_version.h (ASURA_VERSION, ASURA_COMMIT) for a release build and empties it
 // afterwards, so ordinary builds say "dev". Shown in the window titles, the first log line and every problem report, so a tester's report
 // names the exact build.
 #pragma once
-#if __has_include("generated/build_version.h")
+#if defined(RC_INVOKED)                       // the resource compiler has no __has_include: CMakeLists.txt makes sure the file exists
+#include "generated/build_version.h"
+#elif __has_include("generated/build_version.h")
 #include "generated/build_version.h"
 #endif
 #ifndef ASURA_VERSION

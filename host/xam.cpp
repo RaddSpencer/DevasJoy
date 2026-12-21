@@ -2,13 +2,16 @@
 // Saves live in <root>\saves\<file name> with a <file name>.xcontent beside each (the XCONTENT_DATA the game created it with).
 // DLC is game\dlc\<package> (read only), named by game\dlc\<package>.name.
 #include "kernel.h"
+#include "achievements.h"
 #include <windows.h>
 #include <xinput.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <random>
 #include <cmath>
@@ -485,7 +488,44 @@ static void empty_enumerator(PPCContext& ctx, uint32_t sizeOut, uint32_t handleO
     ctx.r3.u64 = 0;
 }
 // XamUserCreateAchievementEnumerator(title, user, xuid, flags, offset, count, size*, handle*)
-static void XamUserCreateAchievementEnumerator_(PPCContext& ctx, uint8_t*) { empty_enumerator(ctx, ctx.r9.u32, ctx.r10.u32, 0x24); }
+// Each item is an XACHIEVEMENT_DETAILS: id, title*, description*, how to unlock*, image, gamerscore, FILETIME, flags. The game compares the
+// list with the trophies in its save (BCSaveParam.LoadTrophy).
+static void XamUserCreateAchievementEnumerator_(PPCContext& ctx, uint8_t*) {
+    const uint32_t first = ctx.r7.u32, count = ctx.r8.u32, sizeOut = ctx.r9.u32, handleOut = ctx.r10.u32;
+    static std::mutex lock; static std::map<uint32_t, std::array<uint32_t, 3>> text;   // the strings stay in guest memory, made once
+    static uint32_t block = 0, used = 0, room = 0;
+    Enumerator e; e.itemSize = 0x24;
+    std::lock_guard<std::mutex> g(lock);
+    static const bool kEmpty = getenv("ASURA_ACHEMPTY") != nullptr;          // test runs: an empty list, as before 2026-12-20
+    static const std::vector<AchievementEntry> none;
+    const auto& list = kEmpty ? none : ach_list();
+    size_t have = 0;
+    for (size_t i = first; i < list.size() && e.items.size() < count; i++) {
+        const AchievementEntry& a = list[i];
+        if (!text.count(a.id)) {
+            std::array<uint32_t, 3> t{}; const std::string* s[3] = { &a.title, &a.unlocked, &a.locked };
+            for (int k = 0; k < 3; k++) {
+                wchar_t w[512]; int n = MultiByteToWideChar(CP_UTF8, 0, s[k]->c_str(), -1, w, 512); if (n <= 0) { w[0] = 0; n = 1; }
+                if (used + n * 2 > room) { room = 0x10000; used = 0; block = vm_alloc(room); }
+                t[k] = block + used; used += n * 2;
+                for (int c = 0; c < n; c++) wr16(t[k] + c * 2, w[c]);
+            }
+            text[a.id] = t;
+        }
+        const uint64_t at = ach_unlocked_at(a.id);
+        have += at != 0;
+        const uint32_t v[9] = { a.id, text[a.id][0], text[a.id][1], text[a.id][2], a.image, a.gamerscore, at > 1 ? (uint32_t)(at >> 32) : 0, at > 1 ? (uint32_t)at : 0,
+                                a.flags | (at ? 0x00030000u : 0u) };   // achieved, and achieved while online
+        std::vector<uint8_t> item(0x24);
+        for (int k = 0; k < 9; k++) { const uint32_t b = _byteswap_ulong(v[k]); memcpy(&item[k * 4], &b, 4); }
+        e.items.push_back(std::move(item));
+    }
+    LOG("[ach] the game reads its list: %zu achievements from %u (asked for %u), %zu unlocked\n", e.items.size(), first, count, have);
+    const uint32_t h = enum_create(std::move(e));
+    if (sizeOut) wr32(sizeOut, 0x24 * std::max(count, 1u));
+    if (handleOut) wr32(handleOut, h);
+    ctx.r3.u64 = 0;
+}
 // XamUserCreateStatsEnumerator(title, user, xuid?, ... size*, handle* on the stack)
 static void XamUserCreateStatsEnumerator_(PPCContext& ctx, uint8_t*) { empty_enumerator(ctx, ctx.r9.u32, ctx.r10.u32, 0x10); }
 
@@ -589,6 +629,7 @@ static void XamContentCreateEx_(PPCContext& ctx, uint8_t*) {
             content_mount(root, dir, true);
         }
     }
+    if (!dlc && status == 0 && mode == 3) ach_save_loaded();     // the save opened to be read (it is written with mode 2)
     LOG("[content] create root=%s folder=%s flags=%X -> %u lr=%08X\n", root.c_str(), dir.c_str(), flags, status, (uint32_t)ctx.lr);
     if (dispOut) wr32(dispOut, disp);
     if (licOut) wr32(licOut, 0xFFFFFFFF);
@@ -711,6 +752,10 @@ static void XMsgInProcessCall_(PPCContext& ctx, uint8_t*) {
     if (app != 0xFA) fprintf(stderr, "[xmsg] unsupported in-process call app=%X msg=%08X lr=%08X\n", app, msg, (uint32_t)ctx.lr);
 }
 static void xmsg_start(PPCContext& ctx, uint32_t app, uint32_t msg, uint32_t ov, uint32_t buf, uint32_t size) {
+    if (app == 0xFB && msg == 0x000B0008 && buf) {               // XGIUserWriteAchievements: {count, array}, each {user, achievement id}
+        const uint32_t n = std::min(rd32(buf), 64u), a = rd32(buf + 4);
+        for (uint32_t i = 0; i < n && a; i++) ach_written(rd32(a + 8 * i + 4));
+    }
     uint32_t st = (app == 0xFB || app == 0xFA || app == 0xF7) ? 0 : ERROR_NOT_FOUND;
     LOG("[xmsg] start app=%X msg=%08X buf=%08X size=%X -> %X\n", app, msg, buf, size, st);
     ctx.r3.u64 = finish(ov, st);

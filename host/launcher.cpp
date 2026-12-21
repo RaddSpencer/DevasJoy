@@ -27,6 +27,12 @@ void find_root() {
     std::string d = p; d = d.substr(0, d.find_last_of('\\'));
     g_exeDir = d;
     if (const char* e = getenv("ASURA_ROOT")) { g_root = e; return; }
+    if (const char* e = getenv("RECOMPLAUNCHER_DATA")) if (*e) {             // as kfile.cpp's data_root()
+        g_root = e; for (char& c : g_root) if (c == '/') c = '\\';
+        while (g_root.size() > 3 && g_root.back() == '\\') g_root.pop_back();
+        CreateDirectoryA(g_root.c_str(), nullptr);
+        return;
+    }
     for (int up = 0; up < 4; up++) {
         if (GetFileAttributesA((d + "\\game\\disc").c_str()) != INVALID_FILE_ATTRIBUTES) { g_root = d; return; }
         d = d.substr(0, d.find_last_of('\\'));

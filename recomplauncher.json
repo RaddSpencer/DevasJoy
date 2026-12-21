@@ -1,0 +1,717 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Deva's Joy (Asura's Wrath)",
+  "repo": "RaddSpencer/DevasJoy",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Your copy of Asura's Wrath for Xbox 360: its World disc image (.iso)",
+      "help": "8,738,846,720 bytes, dumped from your own disc.",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "iso"
+          ]
+        }
+      ],
+      "check": {
+        "ids": [
+          "43430817"
+        ]
+      },
+      "dumps": [
+        {
+          "name": "Asura's Wrath (World)",
+          "size": 8738846720,
+          "crc32": "3b0b4353"
+        }
+      ]
+    },
+    {
+      "id": "dlc1",
+      "role": "dlc",
+      "optional": true,
+      "label": "Episode Pack: Part IV (episodes 19-22)",
+      "help": "Strongly recommended: the four episodes after episode 18, with the story's real ending. The package from your console: a file with a long name and no file type.",
+      "formats": [
+        {
+          "type": "file"
+        }
+      ]
+    },
+    {
+      "id": "dlc2",
+      "role": "dlc",
+      "optional": true,
+      "label": "Episode 11.5",
+      "help": "An extra episode between episodes 11 and 12. The package from your console: a file with a long name and no file type.",
+      "formats": [
+        {
+          "type": "file"
+        }
+      ]
+    },
+    {
+      "id": "dlc3",
+      "role": "dlc",
+      "optional": true,
+      "label": "Episode 15.5",
+      "help": "An extra episode between episodes 15 and 16. The package from your console: a file with a long name and no file type.",
+      "formats": [
+        {
+          "type": "file"
+        }
+      ]
+    },
+    {
+      "id": "dlc4",
+      "role": "dlc",
+      "optional": true,
+      "label": "Lost Episode 1",
+      "help": "A side episode. The package from your console: a file with a long name and no file type.",
+      "formats": [
+        {
+          "type": "file"
+        }
+      ]
+    },
+    {
+      "id": "dlc5",
+      "role": "dlc",
+      "optional": true,
+      "label": "Lost Episode 2",
+      "help": "A side episode. The package from your console: a file with a long name and no file type.",
+      "formats": [
+        {
+          "type": "file"
+        }
+      ]
+    }
+  ],
+  "start": {
+    "program": [
+      "asura.exe"
+    ]
+  },
+  "prepare": {
+    "program": [
+      "asura.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--game={input:game}",
+      "--dlc1={input:dlc1}",
+      "--dlc2={input:dlc2}",
+      "--dlc3={input:dlc3}",
+      "--dlc4={input:dlc4}",
+      "--dlc5={input:dlc5}"
+    ],
+    "label": "Unpacking the game and reading its shaders",
+    "done": [
+      "{data}/private/default_patched.xex",
+      "{data}/private/image.bin",
+      "{data}/cache/shader_index.bin"
+    ],
+    "keeps_copy": true
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/asura.ini"
+        }
+      ],
+      "new": {
+        "language": "auto"
+      }
+    }
+  ],
+  "settings": [
+    {
+      "id": "window",
+      "label": "Window",
+      "group": "Display",
+      "help": "Full screen covers your screen without a border. Alt+Enter or F11 switches while you play.",
+      "in": "args",
+      "choices": [
+        {
+          "label": "Automatic",
+          "args": []
+        },
+        {
+          "label": "Full screen",
+          "args": [
+            "--fullscreen"
+          ]
+        },
+        {
+          "label": "Windowed",
+          "args": [
+            "--windowed"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "resolution",
+      "label": "Resolution",
+      "group": "Display",
+      "help": "What the game draws at. 720p is the console's own. Automatic follows your screen.",
+      "choices": [
+        {
+          "label": "Automatic",
+          "set": {
+            "resscale": "0"
+          }
+        },
+        {
+          "label": "720p",
+          "set": {
+            "resscale": "1"
+          }
+        },
+        {
+          "label": "1440p",
+          "set": {
+            "resscale": "2"
+          }
+        },
+        {
+          "label": "2160p (4K)",
+          "set": {
+            "resscale": "3"
+          }
+        },
+        {
+          "label": "2880p",
+          "set": {
+            "resscale": "4"
+          }
+        }
+      ],
+      "defaults": {
+        "resscale": "0"
+      }
+    },
+    {
+      "id": "output",
+      "label": "Output resolution",
+      "group": "Display",
+      "help": "The size of the picture sent to the screen in full screen.",
+      "choices": [
+        {
+          "label": "The screen's own",
+          "set": {
+            "outres": "0"
+          }
+        },
+        {
+          "label": "720p",
+          "set": {
+            "outres": "720"
+          }
+        },
+        {
+          "label": "1080p",
+          "set": {
+            "outres": "1080"
+          }
+        },
+        {
+          "label": "1440p",
+          "set": {
+            "outres": "1440"
+          }
+        },
+        {
+          "label": "2160p",
+          "set": {
+            "outres": "2160"
+          }
+        }
+      ],
+      "defaults": {
+        "outres": "0"
+      },
+      "advanced": true
+    },
+    {
+      "id": "fps",
+      "label": "Frame rate",
+      "group": "Display",
+      "help": "30 is the console's own.",
+      "choices": [
+        {
+          "label": "30 FPS",
+          "set": {
+            "fps": "30"
+          }
+        },
+        {
+          "label": "60 FPS",
+          "set": {
+            "fps": "60"
+          }
+        }
+      ],
+      "defaults": {
+        "fps": "30"
+      }
+    },
+    {
+      "id": "vsync",
+      "label": "Vsync",
+      "group": "Display",
+      "help": "Off can tear. Pick G-Sync / FreeSync if your screen has variable refresh.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "vsync": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "vsync": "1"
+          }
+        },
+        {
+          "label": "G-Sync / FreeSync",
+          "set": {
+            "vsync": "2"
+          }
+        }
+      ],
+      "defaults": {
+        "vsync": "0"
+      }
+    },
+    {
+      "id": "gamma",
+      "label": "Gamma",
+      "group": "Display",
+      "help": "100 is unchanged. Lower is darker.",
+      "slider": {
+        "key": "gamma",
+        "min": 50,
+        "max": 150,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "gamma": "100"
+      }
+    },
+    {
+      "id": "msaa",
+      "label": "Anti-aliasing (MSAA)",
+      "group": "Graphics",
+      "help": "Smooths the edges of 3D objects. 4x and 8x use more video memory.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "msaa": "0"
+          }
+        },
+        {
+          "label": "2x",
+          "set": {
+            "msaa": "2"
+          }
+        },
+        {
+          "label": "4x",
+          "set": {
+            "msaa": "4"
+          }
+        },
+        {
+          "label": "8x",
+          "set": {
+            "msaa": "8"
+          }
+        }
+      ],
+      "defaults": {
+        "msaa": "0"
+      }
+    },
+    {
+      "id": "fxaa",
+      "label": "Edge filter (FXAA)",
+      "group": "Graphics",
+      "help": "A light filter over the finished picture. Works together with MSAA.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "aa": "0"
+          }
+        },
+        {
+          "label": "FXAA",
+          "set": {
+            "aa": "1"
+          }
+        },
+        {
+          "label": "FXAA (high)",
+          "set": {
+            "aa": "2"
+          }
+        }
+      ],
+      "defaults": {
+        "aa": "0"
+      }
+    },
+    {
+      "id": "filtering",
+      "label": "Texture filtering",
+      "group": "Graphics",
+      "help": "Keeps textures sharp at shallow angles.",
+      "choices": [
+        {
+          "label": "Game's own",
+          "set": {
+            "texfilter": "0"
+          }
+        },
+        {
+          "label": "Bilinear",
+          "set": {
+            "texfilter": "1"
+          }
+        },
+        {
+          "label": "Trilinear",
+          "set": {
+            "texfilter": "2"
+          }
+        },
+        {
+          "label": "Anisotropic 2x",
+          "set": {
+            "texfilter": "3"
+          }
+        },
+        {
+          "label": "Anisotropic 4x",
+          "set": {
+            "texfilter": "4"
+          }
+        },
+        {
+          "label": "Anisotropic 8x",
+          "set": {
+            "texfilter": "5"
+          }
+        },
+        {
+          "label": "Anisotropic 16x",
+          "set": {
+            "texfilter": "6"
+          }
+        }
+      ],
+      "defaults": {
+        "texfilter": "0"
+      }
+    },
+    {
+      "id": "showfps",
+      "label": "Show FPS",
+      "group": "Graphics",
+      "help": "The frame rate in the top left corner.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "showfps": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "showfps": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "showfps": "0"
+      }
+    },
+    {
+      "id": "language",
+      "label": "Language",
+      "group": "Game",
+      "help": "English and Japanese have their own voices. The others are text and subtitles over the English voices, if your copy has them.",
+      "choices": [
+        {
+          "label": "Automatic",
+          "set": {
+            "language": "auto"
+          }
+        },
+        {
+          "label": "English",
+          "set": {
+            "language": "english"
+          }
+        },
+        {
+          "label": "Japanese",
+          "set": {
+            "language": "japanese"
+          }
+        },
+        {
+          "label": "French",
+          "set": {
+            "language": "french"
+          }
+        },
+        {
+          "label": "German",
+          "set": {
+            "language": "german"
+          }
+        },
+        {
+          "label": "Italian",
+          "set": {
+            "language": "italian"
+          }
+        },
+        {
+          "label": "Spanish",
+          "set": {
+            "language": "spanish"
+          }
+        }
+      ],
+      "defaults": {
+        "language": "auto"
+      }
+    },
+    {
+      "id": "skipintro",
+      "label": "Skip splash screens",
+      "group": "Game",
+      "help": "Goes straight to the title screen.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "skipintro": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "skipintro": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "skipintro": "0"
+      }
+    },
+    {
+      "id": "story",
+      "label": "Story Mode",
+      "group": "Story Mode",
+      "help": "Plays the button prompts (QTEs) for you and you take no damage. Achievements earned with either part on are Casual, not Ranked.",
+      "choices": [
+        {
+          "label": "Off",
+          "set": {
+            "invincible": "0",
+            "qteskip": "0"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "invincible": "1",
+            "qteskip": "1"
+          }
+        },
+        {
+          "label": "No damage only",
+          "set": {
+            "invincible": "1",
+            "qteskip": "0"
+          }
+        },
+        {
+          "label": "Automatic QTEs only",
+          "set": {
+            "invincible": "0",
+            "qteskip": "1"
+          }
+        }
+      ],
+      "defaults": {
+        "invincible": "0",
+        "qteskip": "0"
+      }
+    },
+    {
+      "id": "burst",
+      "label": "Burst gauge at start",
+      "group": "Story Mode",
+      "help": "How full the Burst gauge is when a fight begins, in percent. Above 0, achievements are Casual.",
+      "slider": {
+        "key": "burststart",
+        "min": 0,
+        "max": 99,
+        "step": 1,
+        "format": "%d"
+      },
+      "defaults": {
+        "burststart": "0"
+      }
+    },
+    {
+      "id": "music",
+      "label": "Music volume",
+      "group": "Sound",
+      "help": "Percent of the game's own.",
+      "slider": {
+        "key": "volmusic",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "volmusic": "100"
+      }
+    },
+    {
+      "id": "voices",
+      "label": "Voice volume",
+      "group": "Sound",
+      "help": "Percent of the game's own.",
+      "slider": {
+        "key": "volvoice",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "volvoice": "100"
+      }
+    },
+    {
+      "id": "effects",
+      "label": "Effects volume",
+      "group": "Sound",
+      "help": "Percent of the game's own, for everything but music and voices.",
+      "slider": {
+        "key": "volsfx",
+        "min": 0,
+        "max": 100,
+        "step": 5,
+        "format": "%d"
+      },
+      "defaults": {
+        "volsfx": "100"
+      }
+    },
+    {
+      "id": "log",
+      "label": "Record a log",
+      "group": "Problems",
+      "advanced": true,
+      "help": "Writes a log for bug reports. Turn it off again after: it can grow large.",
+      "in": "args",
+      "choices": [
+        {
+          "label": "Off",
+          "args": []
+        },
+        {
+          "label": "On",
+          "args": [
+            "--log"
+          ]
+        }
+      ]
+    }
+  ],
+  "saves": [
+    "{data}/saves"
+  ],
+  "folders": {
+    "saves": [
+      {
+        "path": "{data}/saves"
+      }
+    ],
+    "logs": [
+      {
+        "path": "{data}/logs"
+      }
+    ],
+    "mods": [
+      {
+        "path": "{data}/mods"
+      }
+    ],
+    "game": [
+      {
+        "path": "{data}/game"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "saves",
+      "label": "Open Saves Folder",
+      "open": "saves"
+    },
+    {
+      "id": "mods",
+      "label": "Open Mods Folder",
+      "help": "HD textures are PNG files in its textures folder, named after the texture they replace.",
+      "open": "mods"
+    },
+    {
+      "id": "logs",
+      "label": "Open Logs Folder",
+      "help": "Logs and crash reports.",
+      "open": "logs"
+    }
+  ],
+  "exit_codes": {
+    "4": "The game's files aren't set up. Set it up again on the game's page with your disc image.",
+    "6": "The game couldn't read one of its files. Set it up again on the game's page with your disc image."
+  },
+  "system": {
+    "windows": {
+      "version": "10",
+      "graphics": {
+        "d3d11": "11.0"
+      },
+      "minimum": {
+        "cpu": "x64 with SSE4.1",
+        "gpu": "Direct3D 11 (feature level 11.0)",
+        "storage": "11 GB with all DLC, 6.2 GB without, plus 150 MB for the program"
+      }
+    },
+    "notes": "An Xbox-compatible (XInput) controller is required: keyboard and mouse aren't supported yet.\n\"N\" editions of Windows need the Media Feature Pack.\nThe folder it's installed in must have a path of at most 125 characters."
+  },
+  "looks": {
+    "graphics": "d3d11"
+  }
+}

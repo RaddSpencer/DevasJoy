@@ -425,7 +425,7 @@ void story_set(bool invincible, bool qteskip) {
 
 static std::atomic<int> g_burstStart{0};
 void story_set_burst(int percent) { g_burstStart = percent < 0 ? 0 : percent > 100 ? 100 : percent; }
-static int story_burst_start() {
+int story_burst_start() {
     static const int kEnv = [] { const char* e = getenv("ASURA_BURSTSTART"); const int v = e ? atoi(e) : -1; return v > 100 ? 100 : v; }();
     return kEnv >= 0 ? kEnv : g_burstStart.load();
 }
@@ -592,8 +592,9 @@ static void button_enum_dump(uint32_t self) {
 
 // The episode's map ("BC-S250" for episode 22), set by kfile.cpp as its packages open
 static std::mutex g_mapLock; static std::string g_map;
-void set_current_map(const char* m) { std::lock_guard<std::mutex> g(g_mapLock); if (g_map != m) { g_map = m; fprintf(stderr, "[story] map %s\n", m); } }
-static std::string current_map() { std::lock_guard<std::mutex> g(g_mapLock); return g_map; }
+std::atomic<uint32_t> g_mapOpens{ 0 };           // counts every open, so achievements.cpp sees an episode start even when it is the same one again
+void set_current_map(const char* m) { g_mapOpens++; std::lock_guard<std::mutex> g(g_mapLock); if (g_map != m) { g_map = m; fprintf(stderr, "[story] map %s\n", m); } }
+std::string current_map() { std::lock_guard<std::mutex> g(g_mapLock); return g_map; }
 bool map_is_ep22() { static thread_local std::string last; static thread_local bool v = false; std::string m = current_map(); if (m != last) { last = m; v = (m == "BC-S250"); } return v; }
 // A QTE Story Mode leaves to the player (below) was updated in the last 0.5 s: xam.cpp then presses no combat prompt for it
 static std::atomic<uint64_t> g_manualMs{0};

@@ -31,6 +31,7 @@ asura_logo*.png
 thirdparty/*
 !thirdparty/libmspack/
 !thirdparty/xexpatch/
+!thirdparty/recompachievements/
 
 # player settings written by the Graphics Options menu
 asura.ini

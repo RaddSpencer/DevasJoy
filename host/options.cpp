@@ -27,6 +27,8 @@
 #include "paths.h"
 #include "settings_ini.h"
 #include <windows.h>
+#include <tlhelp32.h>
+#include "achievements.h"
 #include <xinput.h>
 #pragma comment(lib, "xinput.lib")
 #include <algorithm>
@@ -94,6 +96,31 @@ int vsync_choice() { return g_cur.fps == 24 ? (g_cur.pulldown ? 4 : 3) : g_cur.v
 int g_lastRate = 30;                              // the 30 / 60 setting to return to when Vsync leaves the 24 fps choices
 bool row_enabled(int r) { return (r != kRestart || restart_needed()) && (r != kRate || g_cur.fps != 24); }
 
+// RecompLauncher counts the game as closed when the process it started ends (play time, achievements, the save backup). So under it this
+// process stays until the new one ends, hidden, stopped and paged out, and then passes its exit code on.
+[[noreturn]] void hold_for(HANDLE next) {
+    ach_shutdown();                                                         // the new process has the launcher's channel now
+    EnumWindows([](HWND w, LPARAM) -> BOOL {
+        DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
+        if (pid == GetCurrentProcessId() && IsWindowVisible(w)) ShowWindowAsync(w, SW_HIDE);
+        return TRUE;
+    }, 0);
+    Sleep(300);                                                             // the window's thread hides it
+    const DWORD pid = GetCurrentProcessId(), self = GetCurrentThreadId();
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 te{}; te.dwSize = sizeof te;
+    if (snap != INVALID_HANDLE_VALUE)
+        for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te))
+            if (te.th32OwnerProcessID == pid && te.th32ThreadID != self)
+                if (HANDLE t = OpenThread(THREAD_SUSPEND_RESUME, FALSE, te.th32ThreadID)) { SuspendThread(t); CloseHandle(t); }
+    // From here nothing that may take a lock (heap, stdio): a stopped thread can hold it.
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+    WaitForSingleObject(next, INFINITE);
+    DWORD code = 0; GetExitCodeProcess(next, &code);
+    TerminateProcess(GetCurrentProcess(), code);
+    for (;;) Sleep(INFINITE);
+}
+
 void restart() {
     // Variables the ini put in the environment would pin the old values in the new process: drop them so it reads the ini again.
     if (g_envRes) _putenv_s("ASURA_RESSCALE", "");
@@ -107,10 +134,11 @@ void restart() {
     PROCESS_INFORMATION pi{};
     std::wstring cmd = GetCommandLineW();
     if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         fprintf(stderr, "[options] restarting for the new internal resolution or frame rate\n");
         fflush(stderr);
         video_finish();                                                     // video.cpp: keep a recording playable
+        if (getenv("RECOMPLAUNCHER")) hold_for(pi.hProcess);                // doesn't return
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         ExitProcess(0);
     }
     fprintf(stderr, "[options] restart failed (%lu)\n", GetLastError());
@@ -243,6 +271,7 @@ bool options_capturing() { return g_capture.load(); }
 
 // Once per frame from the renderer's swap.
 void options_frame() {
+    ach_frame();                                                            // achievements.cpp
     std::lock_guard<std::mutex> lk(g_lock);
     static bool applied = false;                                            // the saved gamma, once the renderer is running (ASURA_GAMMA wins)
     if (!applied) {
@@ -278,6 +307,8 @@ void options_frame() {
         } else if (g_capture && !(m & (bOk | bCancel | bOpen | bUp | bDown | bLeft | bRight))) g_capture = false;   // keep the closing press from the game
         return;
     }
+    static const bool kTestRestart = [] { const char* e = getenv("ASURA_OPTIONSTEST"); return e && !strcmp(e, "restart"); }();
+    if (kTestRestart) { _putenv_s("ASURA_OPTIONSTEST", ""); Sleep(2000); restart(); }   // test runs: the Restart row, once
     if (!title_screen_active() || (pressed & (bCancel | bOpen))) { g_open = false; g_version++; fprintf(stderr, "[options] Graphics Options closed\n"); return; }
     if (pressed & bUp) move(-1);
     if (pressed & bDown) move(1);

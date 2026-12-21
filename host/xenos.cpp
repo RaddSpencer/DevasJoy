@@ -367,6 +367,7 @@ static const std::string& shader_cache_dir() {
         wchar_t w[MAX_PATH]; GetModuleFileNameW(nullptr, w, MAX_PATH);
         char a[MAX_PATH]; WideCharToMultiByte(CP_ACP, 0, w, -1, a, MAX_PATH, nullptr, nullptr);
         std::string s = a; s = s.substr(0, s.find_last_of('\\')) + "\\shadercache";
+        if (getenv("RECOMPLAUNCHER_DATA") && !getenv("ASURA_ROOT")) s = bcr2_data_root() + "\\shadercache";   // under RecompLauncher everything written is in its data folder
         CreateDirectoryA(s.c_str(), nullptr);
         return s;
     }();
@@ -1886,6 +1887,7 @@ static void manifest_read() {
     // No game code: the code comes from the shader index, built from the player's own game files (shaderindex.cpp).
     g_refPath = getenv("ASURA_SHADERREFS") ? getenv("ASURA_SHADERREFS") : bcr2_data_root() + "\\shader_manifest.txt";
     read_lines(g_refPath, g_refLines);
+    if (!getenv("ASURA_SHADERREFS")) read_lines(exe_dir() + "\\shader_manifest.txt", g_refLines);   // under RecompLauncher the data folder is not the one the release is in
 }
 // A reference line names the index entry (the game's own container) plus the words the game patched when binding the shader
 // (vertex shaders get their vertex fetches written). Needs the index; without it the local record keeps the shader until it is.
@@ -2833,7 +2835,9 @@ static std::wstring assets_dir() {
     wchar_t env[MAX_PATH];
     if (GetEnvironmentVariableW(L"ASURA_ASSETS", env, MAX_PATH)) return env;      // a checkout's host\assets, for builds that sit somewhere else
     wchar_t w[MAX_PATH]; GetModuleFileNameW(nullptr, w, MAX_PATH);
-    const std::string a = bcr2_data_root() + "\\assets"; return std::wstring(a.begin(), a.end());
+    std::string a = bcr2_data_root() + "\\assets";
+    if (GetFileAttributesA(a.c_str()) == INVALID_FILE_ATTRIBUTES) a = exe_dir() + "\\assets";
+    return std::wstring(a.begin(), a.end());
 }
 // The replacement for the atlas, or null to use the game's own.
 // Pictures drawn over the frame after the final pass (the key and mouse icons on the Controls screen), in the 1280x720 space of the game's menus.

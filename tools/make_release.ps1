@@ -1,7 +1,7 @@
 # Builds the recomp and gathers a package that can be handed out and run anywhere:
 #   release\AsurasWrathRecomp-<version>\        the folder
-#   release\AsurasWrathRecomp-<version>.zip     the same, zipped, to send
-#   release\AsurasWrathRecomp-<version>.zip.sha256.txt
+#   release\AsurasWrathRecomp-<version>-Windows-x64.zip     the same, zipped, to send (RecompLauncher picks the zip by the system in its name)
+#   release\AsurasWrathRecomp-<version>-Windows-x64.zip.sha256.txt
 # Contents:
 #   asura.exe, asura_setup.exe       the recomp and its setup, stamped with the version and commit (host\version.h)
 #   asura_launcher.exe               settings (the Options overlay's, plus the language) and Play, before the game (host\launcher.cpp)
@@ -10,6 +10,7 @@
 #   asura_d3dcompiler_47.dll         the Windows SDK's redistributable HLSL compiler (Redist\D3D\x64), renamed so Wine/Proton loads it
 #                                    instead of its own built-in d3dcompiler_47 (see load_compiler in host\xenos.cpp)
 #   shader_manifest.txt              the record of shaders the game uses (no game code: keys into the player's own files), compiled on first start
+#   recomplauncher.json              how RecompLauncher sets the game up, shows its settings and starts it (top of the package)
 #   README.txt, BETA_TESTING.txt, asura_debug.cmd (starts with a log), licenses\
 # No game files or anything made from them go in: the player's own copy is unpacked by asura_setup.exe into that folder (game\, private\).
 # Not included: assets\prompts (PlayStation / Switch button prompts made from the game's own icons by tools\make_prompts.ps1).
@@ -37,11 +38,11 @@ if ($dirty) {
 }
 
 if (-not $NoBuild) {
-    # stamp the version for this build only (host\version.h); removed again afterwards so ordinary builds say "dev"
+    # stamp the version for this build only (host\version.h); emptied again afterwards so ordinary builds say "dev"
     $stamp = Join-Path $repo 'host\generated\build_version.h'
     # ASURA_VERSION_NUM: the numbers for the programs' version information (version.rc), e.g. 0.1.0-beta.3 -> 0,1,0,3
     $nums = @([regex]::Matches($Version, '\d+') | ForEach-Object { $_.Value } | Select-Object -First 4); while ($nums.Count -lt 4) { $nums += '0' }
-    "// written by tools\make_release.ps1; removed after the release build`n#define ASURA_VERSION `"$Version`"`n#define ASURA_COMMIT `"$commit`"`n#define ASURA_VERSION_NUM $($nums -join ',')" |
+    "// written by tools\make_release.ps1; emptied after the release build`n#define ASURA_VERSION `"$Version`"`n#define ASURA_COMMIT `"$commit`"`n#define ASURA_VERSION_NUM $($nums -join ',')" |
         Set-Content -Encoding ascii $stamp
     # version.h includes the stamp only if it exists, which Ninja's dependency lists don't see: touch version.h so everything using it rebuilds,
     # now and again after the stamp is gone
@@ -50,7 +51,7 @@ if (-not $NoBuild) {
     try {
         & cmd /c "`"$repo\host\build.cmd`""
         if ($LASTEXITCODE -ne 0) { throw "build failed" }
-    } finally { Remove-Item -Force $stamp -ErrorAction SilentlyContinue; (Get-Item $versionH).LastWriteTime = Get-Date }
+    } finally { '// no version stamp' | Set-Content -Encoding ascii $stamp; (Get-Item $versionH).LastWriteTime = Get-Date }
     if (-not (Select-String -Path "$build\asura.exe" -Pattern $Version -SimpleMatch -Quiet)) { throw "asura.exe does not carry version $Version" }
 }
 
@@ -65,6 +66,8 @@ Copy-Item "$build\avcodec-*.dll", "$build\avutil-*.dll", "$build\swresample-*.dl
 if (-not (Test-Path "$build\asura_d3dcompiler_47.dll")) { throw "host\build\asura_d3dcompiler_47.dll is missing (the build copies it from the Windows SDK's Redist\D3D\x64)" }
 Copy-Item "$build\asura_d3dcompiler_47.dll" $Out
 Copy-Item "$repo\shader_manifest.txt" $Out
+Get-Content -Raw -Encoding utf8 "$repo\recomplauncher.json" | ConvertFrom-Json | Out-Null   # stops here if it isn't valid JSON
+Copy-Item "$repo\recomplauncher.json" $Out
 
 # Visual C++ runtime: the newest x64 CRT folder of the installed Visual Studio
 $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
@@ -77,6 +80,10 @@ Copy-Item "$repo\thirdparty\ffmpeg\LICENSE.txt" "$Out\licenses\FFmpeg-LICENSE.tx
 Copy-Item "$repo\thirdparty\libmspack\COPYING.LIB" "$Out\licenses\libmspack-COPYING.LIB.txt"
 Copy-Item "$repo\thirdparty\xexpatch\LICENSE-XenonRecomp.md" "$Out\licenses\XenonRecomp-LICENSE.md"
 Copy-Item "$repo\thirdparty\xexpatch\unlicense.txt" "$Out\licenses\tiny-AES-c-unlicense.txt"
+$ach = "$repo\thirdparty\recompachievements"
+Copy-Item "$ach\LICENSE" "$Out\licenses\RecompAchievements-LICENSE.txt"
+Copy-Item "$ach\rcheevos\LICENSE" "$Out\licenses\rcheevos-LICENSE.txt"
+Copy-Item "$ach\cjson\LICENSE" "$Out\licenses\cJSON-LICENSE.txt"
 
 $built = Get-Date -Format 'yyyy-MM-dd'
 @"
@@ -114,6 +121,13 @@ Setup
 
 Run asura_setup.exe again at any time to add DLC.
 
+With RecompLauncher (https://recomplauncher.com)
+  Add the game in the launcher instead and follow its setup screen: choose your disc image and any DLC there.
+  You don't need asura_setup.exe or asura_launcher.exe then. Its page for the game has all the settings, and it
+  shows the game's 45 achievements. Everything is kept in the recompdata folder of the launcher's install,
+  so a copy you set up yourself, as above, is separate. To move saves over, copy the saves folder into recompdata.
+  With Story Mode on, or the Burst gauge set to start filled, achievements are Casual instead of Ranked.
+
 Playing
   - Options (resolution, frame rate, anti-aliasing and MSAA, Story Mode, vsync, button labels...): in asura_launcher.exe, or press
     Back/View on the pad or F1 on the title screen.
@@ -149,7 +163,9 @@ What to try
      30/60, Vsync, full screen (Alt+Enter), Story Mode, Button Labels. Does each change do what it says?
      Language (launcher): do menus, subtitles and voices come up in the language you chose?
   5. Saving and loading: quit and continue later. Does your progress come back?
-  6. Performance: turn on Show FPS in Options. Where does it drop below 30 (or 60)?
+  6. If you use RecompLauncher: setup from its screen, the settings on the game's page, and achievements.
+     Did one unlock when it should? Please tell us which one, and whether it showed as Ranked or Casual.
+  7. Performance: turn on Show FPS in Options. Where does it drop below 30 (or 60)?
 
 What we'd like to hear about
   - Crashes, freezes, or the game stopping with an error (a report is saved in logs\).
@@ -206,18 +222,19 @@ if ($SignThumbprint) {
 # Each program's own hash, so that a tester whose antivirus objects can check the file is the published one
 Get-ChildItem $Out -File | Where-Object { $_.Extension -in '.exe', '.dll' } | Sort-Object Name |
     ForEach-Object { "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower())  $($_.Name)" } | Set-Content -Encoding ascii "$Out\SHA256SUMS.txt"
-$zip = Join-Path (Split-Path -Parent $Out) "$name.zip"
+$zipName = "$name-Windows-x64.zip"
+$zip = Join-Path (Split-Path -Parent $Out) $zipName
 if (Test-Path $zip) { Remove-Item -Force $zip }
 $stage = Join-Path ([IO.Path]::GetTempPath()) "asura_release_$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Force "$stage\$name" | Out-Null
-Get-ChildItem $Out | Where-Object { $_.Name -notin @('game', 'private', 'cache', 'shadercache', 'saves', 'logs', 'screenshots', 'asura.ini') } |
+Get-ChildItem $Out | Where-Object { $_.Name -notin @('game', 'private', 'cache', 'shadercache', 'saves', 'logs', 'screenshots', 'mods', 'achievements', 'recompdata', 'asura.ini') } |
     Copy-Item -Destination "$stage\$name" -Recurse
 Compress-Archive -Path "$stage\$name" -DestinationPath $zip -CompressionLevel Optimal
 Remove-Item -Recurse -Force $stage
 $sha = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
-"$sha  $name.zip" | Set-Content -Encoding ascii "$zip.sha256.txt"
+"$sha  $zipName" | Set-Content -Encoding ascii "$zip.sha256.txt"
 
-$size = (Get-ChildItem $Out -Recurse -File | Where-Object { $_.FullName -notmatch '\\(game|private|cache|shadercache|saves|logs)\\' } | Measure-Object Length -Sum).Sum
+$size = (Get-ChildItem $Out -Recurse -File | Where-Object { $_.FullName -notmatch '\\(game|private|cache|shadercache|saves|logs|screenshots|mods|achievements|recompdata)\\' } | Measure-Object Length -Sum).Sum
 "Version $Version, commit $commit"
 "Folder: $Out ($([math]::Round($size / 1MB)) MB)"
 "Zip:    $zip ($([math]::Round((Get-Item $zip).Length / 1MB)) MB)"

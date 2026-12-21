@@ -7,6 +7,10 @@
   Static recompilation of the game's PowerPC code to x64, with a Direct3D 11 renderer and a Windows runtime.
 </p>
 
+<p align="center">
+  <a href="https://recomplauncher.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+</p>
+
 ---
 
 > [!IMPORTANT]
@@ -23,6 +27,7 @@
 - [Requirements](#requirements)
 - [The game files you need](#the-game-files-you-need)
 - [Installing](#installing)
+- [RecompLauncher and achievements](#recomplauncher-and-achievements)
 - [Playing](#playing)
 - [Updating and adding DLC](#updating-and-adding-dlc)
 - [Troubleshooting and reporting problems](#troubleshooting-and-reporting-problems)
@@ -55,6 +60,8 @@ original: higher internal resolutions, 60 fps and modern display options.
 - **Setup program:** finds and verifies your game files, unpacks them, and lets you add DLC later.
 - **Shaders compiled ahead of time** on the first start (behind a progress screen), and the rest in the background, so shader
   compilation rarely interrupts play.
+- **RecompLauncher support:** set up, change settings and play from [RecompLauncher](https://recomplauncher.com), with the game's own
+  45 achievements.
 - **Skip splash screens** option and an FPS counter.
 
 ## Requirements
@@ -105,6 +112,24 @@ stops short.
 > [!TIP]
 > Windows may show **"Windows protected your PC"** the first time, because the programs aren't signed. Choose **More info**, then
 > **Run anyway**.
+
+## RecompLauncher and achievements
+
+Deva's Joy also works with [RecompLauncher](https://recomplauncher.com). Releases carry a `recomplauncher.json`, so the launcher can:
+
+- **Set the game up:** choose your disc image and any DLC on its setup screen. It runs Deva's Joy's own setup without a window, with the
+  same checks as `asura_setup.exe`, and reads the shaders from the game files.
+- **Change every setting** in the launcher's and in-game Options menus, plus how the window starts. Button Labels isn't there, since
+  releases only include the Xbox prompts.
+- **Back up your saves,** and open the saves, mods and logs folders.
+- **Track achievements:** the 45 achievements of the Xbox 360 game, unlocked by the game itself and shown by the launcher.
+
+An achievement counts as Casual instead of Ranked while Story Mode (either part) is on or the Burst gauge starts filled, and for the rest
+of that session after you turn either off.
+
+**Where things are kept:** started from RecompLauncher, the game keeps everything (unpacked game, saves, `asura.ini`, logs, mods) in the
+`recompdata` folder of its install, so updates don't touch it. Started any other way, it uses its own folder, as before. To carry on with
+saves from a separate copy of Deva's Joy, copy its `saves\` folder into `recompdata\`.
 
 ## Playing
 
@@ -211,7 +236,7 @@ bash tools/patch_e0_alias.sh
 host\build.cmd
 
 # 6. Optional: a release package in release\ (refuses uncommitted changes; see the script header)
-powershell -ExecutionPolicy Bypass -File tools\make_release.ps1 -Version 0.1.0-beta.1
+powershell -ExecutionPolicy Bypass -File tools\make_release.ps1 -Version 0.1.0-beta.4
 ```
 
 During development `host\build\asura.exe` finds the game data in the repository folder (it looks for `game\disc` next to or above the exe).
@@ -222,12 +247,13 @@ During development `host\build\asura.exe` finds the game data in the repository 
 
 | Path | Contents |
 |---|---|
-| `host\` | The runtime: kernel and XAM imports (`kernel.cpp`, `xam.cpp`), file system (`kfile.cpp`), GPU command processor (`gpu.cpp`), the Direct3D 11 Xenos renderer (`xenos.cpp`), audio and XMA decoding (`audio*.cpp`, `xma.cpp`), the Options menu (`options.cpp`), game-specific hooks (`hooks.cpp`, `uescript.cpp`) and setup (`setup.cpp`) |
+| `host\` | The runtime: kernel and XAM imports (`kernel.cpp`, `xam.cpp`), file system (`kfile.cpp`), GPU command processor (`gpu.cpp`), the Direct3D 11 Xenos renderer (`xenos.cpp`), audio and XMA decoding (`audio*.cpp`, `xma.cpp`), the Options menu (`options.cpp`), achievements (`achievements.cpp`), game-specific hooks (`hooks.cpp`, `uescript.cpp`) and setup (`setup.cpp`) |
 | `config\` | XenonRecomp configuration and the jump tables found by `tools\jumptables.py` |
 | `tools\` | Game-file and executable tools (XDVDFS, STFS, XEX), recompilation analysis, the release script |
-| `thirdparty\` | libmspack (LZX), the XEX patcher from XenonRecomp (`xexpatch\`); FFmpeg goes here too, outside git |
+| `thirdparty\` | libmspack (LZX), the XEX patcher from XenonRecomp (`xexpatch\`), RecompLauncher's achievements library (`recompachievements\`); FFmpeg goes here too, outside git |
 | `shader_manifest.txt` | The record of shaders the game uses (keys into your own game files, no game code), compiled on first start |
 | `recomp_check\` | A compile check for the generated code |
+| `recomplauncher.json` | What RecompLauncher needs to set the game up, show its settings and start it |
 | `NOTES.md` | Working notes: how everything was found and fixed, open issues, debug switches |
 | `game\`, `private\`, `ppc\` | Made from your own files; never committed (see `.gitignore`) |
 
@@ -238,6 +264,8 @@ During development `host\build\asura.exe` finds the game data in the repository 
 - [Xenia](https://github.com/xenia-project/xenia), the Xbox 360 emulator: an invaluable reference for the hardware and the Xenos GPU.
 - [libmspack](https://www.cabextract.org.uk/libmspack/) (LGPL 2.1): LZX decompression.
 - [FFmpeg](https://ffmpeg.org/) (LGPL, shared libraries): XMA audio decoding.
+- [Recomp Achievements](https://github.com/elripalda/RecompAchievements) (Recomp Achievements License 1.0) by Ripalda: the connection to
+  RecompLauncher, with [rcheevos](https://github.com/RetroAchievements/rcheevos) and [cJSON](https://github.com/DaveGamble/cJSON) (both MIT).
 - [tiny-AES-c](https://github.com/kokke/tiny-AES-c) (public domain) and TinySHA1: used by the XEX patcher.
 
 Release packages include these licences in `licenses\`.

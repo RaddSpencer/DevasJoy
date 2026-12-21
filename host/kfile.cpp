@@ -16,6 +16,12 @@ static std::string lower(std::string s) { std::transform(s.begin(), s.end(), s.b
 std::string data_root() {
     static const std::string r = [] {
         if (const char* e = getenv("ASURA_ROOT")) return std::string(e);
+        if (const char* e = getenv("RECOMPLAUNCHER_DATA")) if (*e) {   // started by RecompLauncher: everything the player keeps goes in the folder it names
+            std::string d = e; for (char& c : d) if (c == '/') c = '\\';
+            while (d.size() > 3 && d.back() == '\\') d.pop_back();
+            CreateDirectoryA(d.c_str(), nullptr);
+            return d;
+        }
         char p[MAX_PATH]; GetModuleFileNameA(nullptr, p, MAX_PATH);
         std::string d = p; d = d.substr(0, d.find_last_of('\\'));
         const std::string exeDir = d;

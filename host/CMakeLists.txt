@@ -4,14 +4,19 @@ set(CMAKE_CXX_STANDARD 20)
 
 # The recompiled game code is compiled straight into the exe so generated/import_stubs.cpp can override the weak import thunks.
 file(GLOB PPC_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/../ppc/*.cpp")
-set(HOST_SRC main.cpp kernel.cpp kfile.cpp kstring.cpp xam.cpp gpu.cpp audio.cpp hooks.cpp audio_out.cpp xma.cpp xenos.cpp xenos_glue.cpp options.cpp uescript.cpp shaderpack.cpp shaderindex.cpp funcprof.cpp video.cpp generated/import_stubs.cpp)
+set(HOST_SRC main.cpp kernel.cpp kfile.cpp kstring.cpp xam.cpp gpu.cpp audio.cpp hooks.cpp achievements.cpp audio_out.cpp xma.cpp xenos.cpp xenos_glue.cpp options.cpp uescript.cpp shaderpack.cpp shaderindex.cpp funcprof.cpp video.cpp generated/import_stubs.cpp)
 # libmspack's LZX decoder (LGPL 2.1, thirdparty\libmspack): unpacks the cooked packages for the shader index
 set(MSPACK_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/libmspack/mspack)
 set(MSPACK_SRC ${MSPACK_DIR}/lzxd.c)
 set_source_files_properties(${MSPACK_SRC} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "/TC;/O2;/w" COMPILE_DEFINITIONS "_CRT_SECURE_NO_WARNINGS")   # C source, built by the C++ compiler in C mode (/TC)
-add_executable(asura ${HOST_SRC} ${PPC_SRC} ${MSPACK_SRC} version.rc)
+# Recomp Achievements (thirdparty\recompachievements): RecompLauncher's library, with the rcheevos runtime and cJSON it uses
+set(RLACH_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/recompachievements)
+file(GLOB RLACH_SRC CONFIGURE_DEPENDS ${RLACH_DIR}/src/*.c ${RLACH_DIR}/cjson/*.c ${RLACH_DIR}/rcheevos/src/runtime/*.c ${RLACH_DIR}/rcheevos/src/util/*.c)
+set_source_files_properties(${RLACH_SRC} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "/TC;/O2;/w;/I${RLACH_DIR}/include;/I${RLACH_DIR}/cjson;/I${RLACH_DIR}/rcheevos/include;/I${RLACH_DIR}/rcheevos/src;/I${RLACH_DIR}/rcheevos/src/runtime;/I${RLACH_DIR}/rcheevos/src/util" COMPILE_DEFINITIONS "_CRT_SECURE_NO_WARNINGS;RC_DISABLE_LUA")
+add_executable(asura ${HOST_SRC} ${PPC_SRC} ${MSPACK_SRC} ${RLACH_SRC} version.rc)
 target_include_directories(asura PRIVATE
     ${MSPACK_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/recompachievements/include
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../ppc
     ${CMAKE_CURRENT_SOURCE_DIR}/generated
@@ -63,6 +68,11 @@ target_include_directories(asura_setup PRIVATE ${XEXPATCH_DIR} ${MSPACK_DIR})
 set_source_files_properties(setup.cpp PROPERTIES COMPILE_DEFINITIONS "NOMINMAX;_CRT_SECURE_NO_WARNINGS;UNICODE;_UNICODE" COMPILE_OPTIONS "/O2")
 target_link_libraries(asura_setup PRIVATE user32 gdi32 ole32 shell32 bcrypt comdlg32 comctl32 uuid cabinet)
 target_link_options(asura_setup PRIVATE /ENTRY:wmainCRTStartup)
+# The resource compiler reports no includes, so a new version stamp (make_release.ps1 touches version.h) has to be named here
+if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/generated/build_version.h)
+  file(WRITE ${CMAKE_CURRENT_SOURCE_DIR}/generated/build_version.h "// no version stamp\n")
+endif()
+set_source_files_properties(version.rc PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/version.h)
 # version.rc: which program, for its file description and name (1 asura, 2 launcher, 3 setup)
 set_property(TARGET asura APPEND PROPERTY COMPILE_DEFINITIONS $<$<COMPILE_LANGUAGE:RC>:ASURA_FILE_KIND=1>)
 set_property(TARGET asura_launcher APPEND PROPERTY COMPILE_DEFINITIONS $<$<COMPILE_LANGUAGE:RC>:ASURA_FILE_KIND=2>)
