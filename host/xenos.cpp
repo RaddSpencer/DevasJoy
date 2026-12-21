@@ -932,6 +932,16 @@ float4 gridlerp(Texture2D t, SamplerState s, float2 uv, float2 sc, float2 inv, f
   float4 c01 = t.SampleLevel(s, float2(ua.x, ub.y + yoff), 0), c11 = t.SampleLevel(s, float2(ub.x, ub.y + yoff), 0);
   return lerp(lerp(c00, c10, f.x), lerp(c01, c11, f.x), f.y);
 }
+// The same, with a cubic B-spline over 4x4 texels: no creases along the grid. The console's bilinear blend leaves a visible lattice in glows and
+// depth-of-field blur once the screen is sharper than 720p.
+float4 gridcubic(Texture2D t, SamplerState s, float2 uv, float2 sc, float2 inv) {
+  float2 sz = 1.0 / inv, p = uv / sc * sz - 0.5, i0 = floor(p), f = p - i0, g = 1.0 - f;
+  float2 w[4] = { g * g * g / 6.0, (4.0 - 6.0 * f * f + 3.0 * f * f * f) / 6.0, (4.0 - 6.0 * g * g + 3.0 * g * g * g) / 6.0, f * f * f / 6.0 };
+  float4 c = 0;
+  [unroll] for (int y = 0; y < 4; y++) [unroll] for (int x = 0; x < 4; x++)
+    c += w[x].x * w[y].y * t.SampleLevel(s, (clamp(i0 + float2(x - 1, y - 1), 0.0, sz - 1.0) + 0.5) * inv * sc, 0);
+  return c;
+}
 float4 m0(float4 a, float4 b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }
 float m0(float a, float b) { return (a == 0.0 || b == 0.0) ? 0.0 : a * b; }
 float4 texfix(float4 t, int n) {
@@ -1466,7 +1476,8 @@ struct Translator {
             if (dim == 1 && !isVs && !hasLoop && !explicitLod && !denorm && !kMagHw && op != 17) {
                 B += S(" float4 tq=%s;\n", smp.c_str());
                 B += S(" if(tfi[%u].z>1.5){float2 gq=max(abs(ddx(uv)),abs(ddy(uv)))/(tfscale(%u)*tfi[%u].xy);"
-                       "if(max(gq.x,gq.y)*tfi[%u].z<0.75)tq=gridlerp(T2[%u],SS[%u],uv,tfscale(%u),tfi[%u].xy,0.0);}\n", slot, slot, slot, slot, slot, slot, slot, slot);
+                       "if(max(gq.x,gq.y)*tfi[%u].z<0.75){if(frac(tfi[%u].z)>0.1)tq=gridcubic(T2[%u],SS[%u],uv,tfscale(%u),tfi[%u].xy);"
+                       "else tq=gridlerp(T2[%u],SS[%u],uv,tfscale(%u),tfi[%u].xy,0.0);}}\n", slot, slot, slot, slot, slot, slot, slot, slot, slot, slot, slot, slot, slot);
                 smp = "tq";
             }
         }
@@ -2335,6 +2346,24 @@ static uint32_t msaa_samples() {
 // 16-bit float twin would be 335 MB). A draw reaching below this row goes to the single-sample target instead.
 static const uint32_t kMsRows = 720;
 static uint64_t g_rtSeq = 0;
+// The rows (guest pixels) any draw or resolve has reached at an EDRAM base and pitch, in any format. Host targets are sized for all of EDRAM
+// (2,048 rows at 1280), and carrying one format's contents into another (sync_*_alias) over all of it was most of that work at 4x scale.
+static uint32_t g_vsHash = 0, g_psHash = 0;
+static std::unordered_map<uint32_t, uint32_t> g_rowsUsed;
+static void note_rows(uint32_t base, uint32_t pitch, int bottom, const char* what) {
+    uint32_t& n = g_rowsUsed[(base << 16) | (pitch & 0xFFFF)];
+    if (bottom > (int)n) {
+        n = (uint32_t)align_up((uint32_t)bottom, 8);
+        fprintf(stderr, "[rows] f=%llu base %X pitch %u: %u rows in use (%s: vs %08X, colour %08X, mask %X, depth %08X, viewport %d, scissor %d-%d)\n", (unsigned long long)g_frame, base, pitch, n, what, g_vsHash,
+                g_regs[R_COLOR_INFO], g_regs[R_COLOR_MASK], g_regs[R_DEPTHCONTROL], (int)(g_regs[R_VTE_CNTL] & 0x3F), (int)(g_regs[R_WINDOW_TL] >> 16) & 0x3FFF, (int)(g_regs[R_WINDOW_BR] >> 16) & 0x3FFF);
+    }
+}
+static uint32_t host_rows_used(const Rt* r, uint32_t base, uint32_t pitch) {
+    static const bool kAll = getenv("ASURA_ALIASFULL") != nullptr;           // as before: the whole target (A/B tests)
+    const uint32_t full = std::min(r->h * g_resScale, 16384u);
+    auto it = g_rowsUsed.find((base << 16) | (pitch & 0xFFFF));
+    return kAll || it == g_rowsUsed.end() || !it->second ? full : std::min(it->second * g_resScale, full);
+}
 
 static DXGI_FORMAT rt_dxgi(uint32_t f) {
     switch (f) {
@@ -2360,7 +2389,14 @@ static void rt_size(uint32_t pitch, uint32_t& w, uint32_t& h) {
     h = std::min(h, 16384u / (uint32_t)g_resScale);
 }
 
+// A 10-bit format and its resolve view (2 and 10, 3 and 12) hold the same bits and have the same host format, so they share one target. As two,
+// each change between them resolved, copied and refilled the whole multisampled picture. ASURA_RTSPLIT=1: two, as before.
+static uint32_t rt_fmt(uint32_t f) {
+    static const bool split = getenv("ASURA_RTSPLIT") != nullptr;
+    return split ? f : f == 10 ? 2 : f == 12 ? 3 : f;
+}
 static Rt* get_color_rt(uint32_t base, uint32_t fmt, uint32_t pitch) {
+    fmt = rt_fmt(fmt);
     uint64_t key = ((uint64_t)base << 32) | ((uint64_t)fmt << 16) | (pitch & 0xFFFF);
     auto it = g_rts.find(key);
     if (it != g_rts.end()) return it->second;
@@ -2977,8 +3013,8 @@ static void qte_note_texture(uint32_t base, uint64_t hash, uint32_t fmt, uint32_
         // the press flash and success emblem drawn once it is answered (UI pieces that only ever came with the medallion in 30 of the
         // user's captures, episodes 7-9: f9_26748, f9_51244, f9_60605...). Not while a QTE Story Mode leaves to the player is up.
         static const uint32_t kAfter[] = { 0x36CB7551u, 0x1A55482Au, 0x174F53FEu, 0x893BF48Du, 0x6AE087B4u, 0x1E133632u };
-        bool story_manual_recent();
-        if (ui && story_qteskip() && !story_manual_recent()) {
+        bool story_manual_prompt();
+        if (ui && story_qteskip() && !story_manual_prompt()) {
             if (std::find(std::begin(kChoice), std::end(kChoice), h) != std::end(kChoice)) g_hideDraw = true;
             else if (combat_prompt_recent() && std::find(std::begin(kAfter), std::end(kAfter), h) != std::end(kAfter)) g_hideDraw = true;
         }
@@ -3667,7 +3703,7 @@ static void probeq_report() {
 }
 static std::vector<uint32_t> g_vsCode, g_psCode;
 static uint64_t g_vsGen = 0, g_psGen = 0;                                    // bumped when the loaded shader code really changes (issue_draw reuses its lookup)
-static uint32_t g_vsHash = 0, g_psHash = 0;
+// g_vsHash, g_psHash: above, with the targets
 static XShader* g_vsCur = nullptr; static XShader* g_psCur = nullptr; static uint32_t g_psParamGen = 0xFFFFFFFFu;
 
 struct alignas(16) StateCb {
@@ -4382,16 +4418,62 @@ static D3D11_RECT ms_area(const Rt* r, uint32_t w, uint32_t h, bool full) {
 }
 // The single-sample target is about to be read (or partly written): bring the twin's newer samples back into it.
 static uint64_t g_msStat[7];                                               // draws: twin, wide single-sample, too tall; passes: resolve, fill; pixels: resolved, filled (host)
+// ASURA_MSLOG=<frame>[,<count>]: every resolve and fill of those frames with its cause and the draws since the last one ([mslog])
+static const char* g_msWhy = "";
+static bool mslog_on() {
+    static uint64_t from = ~0ull, n = 1;
+    static const bool on = [] { const char* e = getenv("ASURA_MSLOG"); if (!e) return false; unsigned long long a = 0, b = 1; sscanf(e, "%llu,%llu", &a, &b); from = a; n = b; return true; }();
+    return on && g_frame >= from && g_frame < from + n;
+}
+static void mslog(const char* op, const Rt* r, const D3D11_RECT& a) {
+    if (!mslog_on()) return;
+    static uint64_t lastDraw = 0;
+    const uint32_t ci = g_regs[R_COLOR_INFO];
+    fprintf(stderr, "[mslog] f=%llu %s %s %ux%u fmt%u by %s rect=%ld,%ld-%ld,%ld after %llu draws; c%03X/f%u d%03X mask=%X dc=%X\n", (unsigned long long)g_frame, op, r->isDepth ? "depth" : "colour", r->w, r->h, (unsigned)r->fmt,
+            g_msWhy, a.left, a.top, a.right, a.bottom, (unsigned long long)(g_msStat[0] + g_msStat[1] + g_msStat[2] - lastDraw), ci & 0xFFF, (ci >> 16) & 0xF, g_regs[R_DEPTH_INFO] & 0xFFF, g_regs[R_COLOR_MASK], g_regs[R_DEPTHCONTROL]);
+    lastDraw = g_msStat[0] + g_msStat[1] + g_msStat[2];
+}
+// Colour samples averaged by the GPU's own resolve, which works on the compressed samples: reading all 8 in a shader was the largest pass in
+// every play session's GPU report at 4x scale. It can only do whole textures of the same size, hence the go-between, and small areas stay with
+// the shader. ASURA_MSHWRESOLVE=0: the shader always.
+static bool ms_hw_resolve(Rt* r, uint32_t w, uint32_t h, const D3D11_RECT& a) {
+    static const bool kOff = getenv("ASURA_MSHWRESOLVE") && atoi(getenv("ASURA_MSHWRESOLVE")) == 0;
+    if (kOff || (uint64_t)(a.right - a.left) * (a.bottom - a.top) * 4 < (uint64_t)w * h) return false;
+    struct Tmp { uint32_t w, h; DXGI_FORMAT fmt; ComPtr<ID3D11Texture2D> tex; };
+    static std::vector<Tmp> tmps;
+    Tmp* t = nullptr;
+    for (auto& e : tmps) if (e.w == w && e.h == h && e.fmt == r->fmt) t = &e;
+    if (!t) {
+        Tmp n{ w, h, r->fmt, nullptr };
+        UINT sup = 0;
+        if (SUCCEEDED(g_dev->CheckFormatSupport(r->fmt, &sup)) && (sup & D3D11_FORMAT_SUPPORT_MULTISAMPLE_RESOLVE)) {
+            D3D11_TEXTURE2D_DESC d{}; d.Width = w; d.Height = h; d.MipLevels = 1; d.ArraySize = 1; d.Format = r->fmt; d.SampleDesc.Count = 1;
+            d.Usage = D3D11_USAGE_DEFAULT; d.BindFlags = D3D11_BIND_RENDER_TARGET;
+            g_dev->CreateTexture2D(&d, nullptr, &n.tex);
+        }
+        tmps.push_back(std::move(n)); t = &tmps.back();
+    }
+    if (!t->tex) return false;
+    ID3D11ShaderResourceView* nul[32] = {};
+    g_ctx->PSSetShaderResources(0, 32, nul);
+    ID3D11RenderTargetView* none[1] = { nullptr };
+    g_ctx->OMSetRenderTargets(1, none, nullptr); invalidate_binds();
+    g_ctx->ResolveSubresource(t->tex.Get(), 0, r->msTex.Get(), 0, r->fmt);
+    const D3D11_BOX box{ (UINT)a.left, (UINT)a.top, 0, (UINT)a.right, (UINT)a.bottom, 1 };
+    g_ctx->CopySubresourceRegion(r->tex.Get(), 0, a.left, a.top, 0, t->tex.Get(), 0, &box);
+    return true;
+}
 static void ms_resolve(Rt* r) {
     if (!r || r->ms != 2) return;
     const uint32_t w = r->w * g_resScale, h = ms_rows(r);
     const D3D11_RECT a = ms_area(r, w, h, false);
     r->ms = 1; r->msDirty = {};
     if (rect_empty(a)) return;
+    mslog("resolve", r, a);
     g_msStat[3]++; g_msStat[5] += (uint64_t)(a.right - a.left) * (a.bottom - a.top);
     if (kGpuProf) gpuprof_mark(r->isDepth ? "msaa resolve depth" : "msaa resolve colour");
     if (r->isDepth) ms_copy_depth(r, r->dsv.Get(), r->msSrv.Get(), r->msStencilSrv.Get(), true, w, h, a);
-    else ms_pass(r->rtv.Get(), nullptr, ms_ps(0), r->msSrv.Get(), nullptr, 0, w, h, a);
+    else if (!ms_hw_resolve(r, w, h, a)) ms_pass(r->rtv.Get(), nullptr, ms_ps(0), r->msSrv.Get(), nullptr, 0, w, h, a);
 }
 // The twin is about to be drawn into: create it, and bring the single-sample target's newer contents into it. False: can't.
 static bool ms_ready(Rt* r) {
@@ -4401,6 +4483,7 @@ static bool ms_ready(Rt* r) {
         const uint32_t w = r->w * g_resScale, h = ms_rows(r);
         const D3D11_RECT a = ms_area(r, w, h, r->msFull);
         if (!rect_empty(a)) {
+            mslog("fill", r, a);
             g_msStat[4]++; g_msStat[6] += (uint64_t)(a.right - a.left) * (a.bottom - a.top);
             if (kGpuProf) gpuprof_mark(r->isDepth ? "msaa fill depth" : "msaa fill colour");
             if (r->isDepth) ms_copy_depth(r, r->msDsv.Get(), r->srv.Get(), r->stencilSrv.Get(), false, w, h, a);
@@ -4591,7 +4674,7 @@ static bool fast_clear(bool withColor, uint32_t numVerts) {
         for (int i = 0; i < 4; i++) {
             if (((mask >> (4 * i)) & 0xF) == 0) continue;
             uint32_t ci = g_regs[regs[i]];
-            uint64_t key = ((uint64_t)(ci & 0xFFF) << 32) | ((uint64_t)((ci >> 16) & 0xF) << 16) | (hostPitch & 0xFFFF);
+            uint64_t key = ((uint64_t)(ci & 0xFFF) << 32) | ((uint64_t)rt_fmt((ci >> 16) & 0xF) << 16) | (hostPitch & 0xFFFF);
             if (i == 0 || g_rts.count(key)) {                               // later slots may hold stale registers: only touch known targets
                 Rt* r = get_color_rt(ci & 0xFFF, (ci >> 16) & 0xF, hostPitch);
                 rt_clear_color(r, vc, partial ? rects.data() : nullptr, (UINT)rects.size());
@@ -4799,6 +4882,12 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
         for (auto& u : vs->vf) { uint32_t f0 = g_regs[R_FETCH + u.slot * 2], f1 = g_regs[R_FETCH + u.slot * 2 + 1]; fprintf(stderr, " %u:addr=%08X,words=%u,end=%u,stride=%u", u.slot, f0 & ~3u, (f1 >> 2) & 0xFFFFFF, f1 & 3, u.stride); }
         fprintf(stderr, "\n");
     }
+    if (mslog_on() && num > 1 && num <= 6 && (g_regs[R_SURFACE_INFO] & 0x3FFF) >= 960) {   // the screen-sized draws of the traced frame
+        const uint32_t* tf = &g_regs[R_FETCH + (ps && !ps->tex.empty() ? ps->tex[0].slot : 0) * 6];
+        fprintf(stderr, "[mslog] f=%llu   quad vs=%016llX ps=%016llX prim=%u num=%u c%03X/f%u d%03X mask=%X dc=%X blend=%08X cc=%08X textures=%zu first=%08X fmt%u %ux%u\n", (unsigned long long)g_frame,
+                (unsigned long long)vs->hash, (unsigned long long)(ps ? ps->hash : 0), prim, num, g_regs[R_COLOR_INFO] & 0xFFF, (g_regs[R_COLOR_INFO] >> 16) & 0xF, g_regs[R_DEPTH_INFO] & 0xFFF,
+                g_regs[R_COLOR_MASK], g_regs[R_DEPTHCONTROL], g_regs[0x2201], g_regs[0x2202], ps ? ps->tex.size() : 0, tf[1] & 0xFFFFF000u, tf[1] & 63, (tf[2] & 0x1FFF) + 1, ((tf[2] >> 13) & 0x1FFF) + 1);
+    }
     DP(1);
     if (!shaders_ready(vs, ps, prim == 8 || mx)) return;                    // a memexport draw left out would lose the memory it writes
     if (!run_sh(vs)->ok) return;
@@ -4811,12 +4900,29 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
     ID3D11RenderTargetView* rtvs[4] = {};
     Rt* cols[4] = {}; Rt* dep = nullptr;                                    // for MSAA (ms_*)
     uint32_t rw = 0, rh = 0;
+    int drawBottom = 0;
+    if (!mx) {
+        int a0, b0, a1, hx, hy; compute_scissor(a0, b0, a1, drawBottom); host_tile_shift(hx, hy); drawBottom += hy;
+        // D3D's own clears (vs 25E777FC) are screen-space rectangles under an 8192-row scissor: what they reach is the rectangle's end. Taken by
+        // the scissor they kept such draws off the multisampled twins and made every row of EDRAM count as in use (note_rows).
+        const uint32_t* vf = &g_regs[R_FETCH];
+        if (drawBottom > (int)kMsRows && prim == 8 && num == 3 && !(g_regs[R_VTE_CNTL] & 0x3F) && (vf[0] & 3) == 3 && g_vsHash == 0x25E777FC) {
+            const uint32_t stride = ((vf[1] >> 2) & 0xFFFFFF) / 3, endian = vf[1] & 3;
+            float yMax = -1;
+            if (stride >= 2 && endian == 2) for (uint32_t k = 0; k < 3; k++) {
+                const uint32_t w = _byteswap_ulong(*(const uint32_t*)phys((vf[0] & ~3u) + (k * stride + 1) * 4));
+                float y; memcpy(&y, &w, 4); if (y > yMax) yMax = y;
+            }
+            if (yMax > 0 && yMax < 8192) drawBottom = std::min(drawBottom, (int)std::ceil(yMax) + hy);
+        }
+    }
     if (mx) rw = rh = 1;                                                    // no targets; the points rasterise to nothing that is kept
     else if (!depthOnly) {
         static const uint32_t regs[4] = { R_COLOR_INFO, R_COLOR1_INFO, R_COLOR2_INFO, R_COLOR3_INFO };
         for (int i = 0; i < 4; i++) {
             if (((mask >> (4 * i)) & 0xF) == 0) continue;
             uint32_t ci = g_regs[regs[i]];
+            note_rows(ci & 0xFFF, pitch, drawBottom, "draw");
             Rt* r = get_color_rt(ci & 0xFFF, (ci >> 16) & 0xF, pitch);
             sync_color_alias(r, ci & 0xFFF, (ci >> 16) & 0xF, pitch);
             // Slots can share an EDRAM base. D3D11 rejects a view bound twice and silently keeps the previous targets,
@@ -4832,6 +4938,7 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
     ID3D11DepthStencilView* dsv = nullptr;
     if ((dc & 3) && !mx) {
         uint32_t depthBase = g_regs[R_DEPTH_INFO] & 0xFFF;
+        note_rows(depthBase, pitch, drawBottom, "draw");
         Rt* d = get_depth_rt(depthBase, pitch);
         sync_depth_alias(d, depthBase, pitch);
         if (dc & 4) d->seq = ++g_rtSeq;                                     // writes depth from here on
@@ -4847,12 +4954,14 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
             int sx0, sy0, sx1, sy1; compute_scissor(sx0, sy0, sx1, sy1);
             int hx, hy; host_tile_shift(hx, hy);
             area = { std::max(sx0 + hx, 0) * (LONG)g_resScale, std::max(sy0 + hy, 0) * (LONG)g_resScale, std::max(sx1 + hx, 0) * (LONG)g_resScale, std::max(sy1 + hy, 0) * (LONG)g_resScale };
+            const int bottom = std::min(sy1 + hy, drawBottom);
+            area.bottom = std::min(area.bottom, (LONG)std::max(bottom, 0) * (LONG)g_resScale);
             bool anyCol = false, colNewer = false;
             for (Rt* c : cols) if (c) { anyCol = true; if (c->ms == 2) colNewer = true; }
-            if (sy1 + hy <= (int)kMsRows) useMs = anyCol ? (dep != nullptr || colNewer) : (dep && dep->msTex);
+            if (bottom <= (int)kMsRows) useMs = anyCol ? (dep != nullptr || colNewer) : (dep && dep->msTex);
             if (useMs) for (Rt* c : cols) if (c && !ms_ready(c)) useMs = false;
             if (useMs && dep && !ms_ready(dep)) useMs = false;
-            g_msStat[useMs ? 0 : sy1 + hy <= (int)kMsRows ? 1 : 2]++;
+            g_msStat[useMs ? 0 : bottom <= (int)kMsRows ? 1 : 2]++;
             static uint64_t lastF = 0;                                      // [msaa] every 600 frames
             if (g_frame >= lastF + 600) {
                 const double full = 1280.0 * 720.0 * g_resScale * g_resScale;  // pixels as whole 720p screens at this scale
@@ -5182,14 +5291,16 @@ static void issue_draw(uint32_t init, const uint32_t* inlineIdx, uint32_t dmaBas
             cb.tfp[u.slot * 4] = (float)w / sf->w; cb.tfp[u.slot * 4 + 1] = (float)h / sf->h;
             cb.tfi[u.slot * 4] = 1.0f / w; cb.tfi[u.slot * 4 + 1] = 1.0f / h;
             {   // Shadow maps are rendered at the render scale, but UE3's filter (point taps at texel offsets, blended with getWeights) steps on the
-                // console's texel grid, so above scale 1 shadows kept the console's blockiness. ASURA_SHADOWHIRES=1: the filter steps on the host grid
-                // (taps and weights both follow tfi), giving the scaled map's full detail with a proportionally narrower penumbra. Experimental.
-                static const bool kShadowHi = getenv("ASURA_SHADOWHIRES") && atoi(getenv("ASURA_SHADOWHIRES")) != 0;
+                // console's texel grid, so above scale 1 shadows kept the console's blockiness. The filter steps on the host grid instead
+                // (taps and weights both follow tfi), giving the scaled map's full detail with a proportionally narrower penumbra. ASURA_SHADOWHIRES=0: as the console.
+                static const bool kShadowHi = !getenv("ASURA_SHADOWHIRES") || atoi(getenv("ASURA_SHADOWHIRES")) != 0;
                 if (kShadowHi && u.weights && u.dim == 1 && g_resScale > 1) { cb.tfi[u.slot * 4] /= (float)g_resScale; cb.tfi[u.slot * 4 + 1] /= (float)g_resScale; }
             }
             {   // magnified reads on the guest grid (the shader's tq/gridlerp branch, emit_tfetch): render scale when magnification is linear
                 const uint32_t mag = u.magf >= 0 ? (uint32_t)u.magf : (tf[3] >> 19) & 3;
-                if (u.dim == 1 && !u.weights && g_resScale > 1 && mag == 1) cb.tfi[u.slot * 4 + 2] = (float)g_resScale;
+                // + 0.25: with the cubic filter (gridcubic). ASURA_MAGCUBIC=0: the console's bilinear blend.
+                static const float kCubic = getenv("ASURA_MAGCUBIC") && atoi(getenv("ASURA_MAGCUBIC")) == 0 ? 0.0f : 0.25f;
+                if (u.dim == 1 && !u.weights && g_resScale > 1 && mag == 1) cb.tfi[u.slot * 4 + 2] = (float)g_resScale + kCubic;
             }
             if (u.dim == 2) {                                               // slices one under another, 32-row aligned
                 cb.tfp[u.slot * 4 + 3] = (float)depth;
@@ -5896,7 +6007,7 @@ static void sync_depth_alias(Rt* depth, uint32_t base, uint32_t pitch) {
         auto it = g_rts.find(key);
         if (it == g_rts.end() || it->second->seq <= depth->seq) continue;
         Rt* c = it->second;
-        ms_resolve(c);                                                      // read below; depth is rewritten whole (ms_stale)
+        g_msWhy = "depth alias"; ms_resolve(c); g_msWhy = "";               // read below; depth is rewritten whole (ms_stale)
         ID3D11ShaderResourceView* nul[32] = {};
         g_ctx->PSSetShaderResources(0, 32, nul);
         g_ctx->OMSetRenderTargets(0, nullptr, depth->dsv.Get());
@@ -5912,7 +6023,7 @@ static void sync_depth_alias(Rt* depth, uint32_t base, uint32_t pitch) {
         g_ctx->RSSetState(get_rs(0, true, true, 0, 0));
         D3D11_VIEWPORT vp{ 0, 0, (float)(depth->w * g_resScale), (float)(depth->h * g_resScale), 0, 1 };
         g_ctx->RSSetViewports(1, &vp);
-        D3D11_RECT sc{ 0, 0, (LONG)(depth->w * g_resScale), (LONG)(depth->h * g_resScale) };
+        D3D11_RECT sc{ 0, 0, (LONG)(depth->w * g_resScale), (LONG)host_rows_used(depth, base, pitch) };
         g_ctx->RSSetScissorRects(1, &sc);
         ID3D11ShaderResourceView* s = c->srv.Get();
         g_ctx->PSSetShaderResources(0, 1, &s);
@@ -5920,6 +6031,7 @@ static void sync_depth_alias(Rt* depth, uint32_t base, uint32_t pitch) {
         g_ctx->PSSetShaderResources(0, 1, nul);
         depth->seq = ++g_rtSeq;
         ms_stale(depth);
+        depth->stBits = 0;                                                  // just cleared: no bits to carry into the twin
         logf_once("alias","colour target at EDRAM base %X carried into depth (aliasing)", base);
     }
 }
@@ -5932,6 +6044,7 @@ static void sync_depth_alias(Rt* depth, uint32_t base, uint32_t pitch) {
 // the host formats match, re-encoded between half floats and 7e3 bits when they don't (Xenia's conversion).
 static void sync_color_alias(Rt* r, uint32_t base, uint32_t fmt, uint32_t pitch) {
     if (!is_10bit_family(fmt)) return;
+    fmt = rt_fmt(fmt);
     Rt* src = nullptr; uint32_t srcFmt = 0;
     for (uint32_t f : { 2u, 3u, 10u, 12u }) {
         if (f == fmt) continue;
@@ -5939,10 +6052,16 @@ static void sync_color_alias(Rt* r, uint32_t base, uint32_t fmt, uint32_t pitch)
         if (it != g_rts.end() && it->second->seq > r->seq && (!src || it->second->seq > src->seq)) { src = it->second; srcFmt = f; }
     }
     if (!src) return;
-    ms_resolve(src);                                                        // read below; r is rewritten whole (ms_stale)
-    ms_stale(r);
+    g_msWhy = "colour alias"; ms_resolve(src); g_msWhy = "";                // read below; r is rewritten whole (ms_stale)
+    const uint32_t rows = host_rows_used(r, base, pitch);
+    const D3D11_RECT whole{ 0, 0, (LONG)(r->w * g_resScale), (LONG)rows };
+    ms_stale(r, &whole);
+    if (kGpuProf) gpuprof_mark("colour alias");
     if (is_7e3_float(fmt) == is_7e3_float(srcFmt)) {
-        g_ctx->CopyResource(r->tex.Get(), src->tex.Get());
+        ID3D11RenderTargetView* none[1] = { nullptr };
+        g_ctx->OMSetRenderTargets(1, none, nullptr); invalidate_binds();
+        const D3D11_BOX box{ 0, 0, 0, r->w * g_resScale, rows, 1 };
+        g_ctx->CopySubresourceRegion(r->tex.Get(), 0, 0, 0, 0, src->tex.Get(), 0, &box);
     } else {
         static ComPtr<ID3D11PixelShader> toBits, toFloat;
         if (!toBits) {
@@ -5976,7 +6095,7 @@ static void sync_color_alias(Rt* r, uint32_t base, uint32_t fmt, uint32_t pitch)
         g_ctx->RSSetState(get_rs(0, true, true, 0, 0));
         D3D11_VIEWPORT vp{ 0, 0, (float)(r->w * g_resScale), (float)(r->h * g_resScale), 0, 1 };
         g_ctx->RSSetViewports(1, &vp);
-        D3D11_RECT sc{ 0, 0, (LONG)(r->w * g_resScale), (LONG)(r->h * g_resScale) };
+        const D3D11_RECT sc = whole;
         g_ctx->RSSetScissorRects(1, &sc);
         ID3D11ShaderResourceView* s = src->srv.Get();
         g_ctx->PSSetShaderResources(0, 1, &s);
@@ -5987,6 +6106,23 @@ static void sync_color_alias(Rt* r, uint32_t base, uint32_t fmt, uint32_t pitch)
     }
     r->seq = src->seq;
     logf_once(S("alias10_%u_%u", srcFmt, fmt).c_str(), "EDRAM base %X: format %u carried into format %u (shared 10-bit bits)", base, srcFmt, fmt);
+}
+
+// The depth blits (g_psBlitDepth, g_psBlitRaw) reading sample 0 of a multisampled twin
+static ComPtr<ID3D11PixelShader> g_psBlitDepthMs, g_psBlitRawMs;
+static bool ms_depth_blits() {
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        const char* d = "Texture2DMS<float> src:register(t0); cbuffer P:register(b2){ float2 ofs; float2 scale; uint swaprb; };\n"
+            "float4 main(float4 p:SV_Position):SV_Target { float d=src.Load(int2(p.xy*scale+ofs),0); return float4(d,d,d,1); }\n";
+        const char* w = "Texture2DMS<float> src:register(t0); Texture2DMS<uint2> sten:register(t1); cbuffer P:register(b2){ float2 ofs; float2 scale; uint swaprb; };\n"
+            "float4 main(float4 p:SV_Position):SV_Target { int2 c=int2(p.xy*scale+ofs); float x=src.Load(c,0); uint d=(x>=0.5)?((uint)round(x*16777216.0)-1u):(uint)round(x*16777215.0); d=min(d,0xFFFFFFu); uint s=sten.Load(c,0).g;\n"
+            "  uint w=(d<<8)|(s&255); return float4(w&255,(w>>8)&255,(w>>16)&255,(w>>24)&255)/255.0; }\n";
+        if (auto b = compile_cached(d, "main", "ps_5_0")) g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_psBlitDepthMs);
+        if (auto b = compile_cached(w, "main", "ps_5_0")) g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_psBlitRawMs);
+    }
+    return g_psBlitDepthMs && g_psBlitRawMs;
 }
 
 static void do_resolve() {
@@ -6030,6 +6166,8 @@ static void do_resolve() {
     uint32_t destFmt = (di >> 7) & 63;
     static const uint32_t regsC[4] = { R_COLOR_INFO, R_COLOR1_INFO, R_COLOR2_INFO, R_COLOR3_INFO };
     uint32_t ci = g_regs[regsC[srcSel & 3]];
+    if (!isDepth || colorClear) note_rows(ci & 0xFFF, pitch, y1 + hostY, "resolve");
+    if (isDepth || depthClear) note_rows(g_regs[R_DEPTH_INFO] & 0xFFF, pitch, y1 + hostY, "resolve");
     Rt* colorSrc = (!isDepth || colorClear) ? get_color_rt(ci & 0xFFF, (ci >> 16) & 0xF, pitch) : nullptr;
     if (colorSrc) sync_color_alias(colorSrc, ci & 0xFFF, (ci >> 16) & 0xF, pitch);
     Rt* depthRt = (isDepth || depthClear) ? get_depth_rt(g_regs[R_DEPTH_INFO] & 0xFFF, pitch) : nullptr;
@@ -6041,7 +6179,11 @@ static void do_resolve() {
 
     if (cmd != 3 && destBase != 0 && destPitch != 0) {
         Rt* src = isDepth ? depthRt : colorSrc;
-        ms_resolve(src);                                                    // the twin's samples, averaged (depth: sample 0)
+        // Depth is read straight from the twin (its sample 0, as ms_copy_depth takes): copying it into the single-sample depth buffer first, with
+        // its stencil a bit at a time, cost 6-9 ms a frame in episodes 12-14 at 4x scale. ASURA_MSDEPTHDIRECT=0: as before.
+        static const bool kNoDirect = getenv("ASURA_MSDEPTHDIRECT") && atoi(getenv("ASURA_MSDEPTHDIRECT")) == 0;
+        const bool twinDepth = isDepth && !kNoDirect && src->ms == 2 && x0 + hostX >= 0 && y0 + hostY >= 0 && (uint32_t)(y1 + hostY) * g_resScale <= ms_rows(src) && ms_depth_blits();
+        if (!twinDepth) { g_msWhy = "guest resolve"; ms_resolve(src); g_msWhy = ""; }   // the twin's samples, averaged
         DXGI_FORMAT fmt = isDepth ? DXGI_FORMAT_R32_FLOAT : src->fmt;
         // 16-bit destinations: the resolve converts to the destination format and number type (RB_COPY_DEST_INFO 13-15:
         // 0 unorm, 1 snorm, 7 float) after scaling by 2^(exponent bias, bits 16-21). The game copies its 16_16_16_16 post
@@ -6097,9 +6239,10 @@ static void do_resolve() {
             const int rs = g_resScale;
             const int srcX = (x0 + hostX) * rs, srcY = (y0 + hostY) * rs;
             int dx0 = x0 + ox, dy0 = y0 + oy, dx1 = x1 + ox, dy1 = y1 + oy;
-            blit(src->srv.Get(), isDepth ? g_psBlitDepth.Get() : g_psBlit.Get(), sf->rtv.Get(), sf->w * rs, sf->h * rs, dx0 * rs, dy0 * rs, std::min(dx1, (int)sf->w) * rs, std::min(dy1, (int)sf->h) * rs, srcX, srcY, destSwap && !isDepth);
+            ID3D11ShaderResourceView* from = twinDepth ? src->msSrv.Get() : src->srv.Get();
+            blit(from, twinDepth ? g_psBlitDepthMs.Get() : isDepth ? g_psBlitDepth.Get() : g_psBlit.Get(), sf->rtv.Get(), sf->w * rs, sf->h * rs, dx0 * rs, dy0 * rs, std::min(dx1, (int)sf->w) * rs, std::min(dy1, (int)sf->h) * rs, srcX, srcY, destSwap && !isDepth);
             if (isDepth && sf->rawRtv)
-                blit(src->srv.Get(), g_psBlitRaw.Get(), sf->rawRtv.Get(), sf->w * rs, sf->h * rs, dx0 * rs, dy0 * rs, std::min(dx1, (int)sf->w) * rs, std::min(dy1, (int)sf->h) * rs, srcX, srcY, false, 1, 1, src->stencilSrv.Get());
+                blit(from, twinDepth ? g_psBlitRawMs.Get() : g_psBlitRaw.Get(), sf->rawRtv.Get(), sf->w * rs, sf->h * rs, dx0 * rs, dy0 * rs, std::min(dx1, (int)sf->w) * rs, std::min(dy1, (int)sf->h) * rs, srcX, srcY, false, 1, 1, twinDepth ? src->msStencilSrv.Get() : src->stencilSrv.Get());
             sf->guestHash = guest_sample_hash(sf->base, sf->end - sf->base);
             sf->swapped = destSwap && !isDepth;
             if (sf->mips > 1) sf->mipsDirty = true;

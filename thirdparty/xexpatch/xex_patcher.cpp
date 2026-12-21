@@ -533,6 +533,61 @@ XexPatcher::Result XexPatcher::apply(const uint8_t* xexBytes, size_t xexBytesSiz
     return Result::Success;
 }
 
+// Deva's Joy addition: the base executable alone, decrypted and decompressed: its own header (headerSize bytes, unchanged) followed by
+// the flat image. For making the updated executable from the disc's (host/tudelta.h).
+XexPatcher::Result XexPatcher::unpack(const uint8_t* x, size_t n, std::vector<uint8_t>& out)
+{
+    if (n < 0x200 || memcmp(x, "XEX2", 4) != 0) return Result::XexFileInvalid;
+    const Xex2Header* h = (const Xex2Header*)x;
+    const uint32_t hs = h->headerSize;
+    const Xex2SecurityInfo* sec = (const Xex2SecurityInfo*)(x + h->securityOffset);
+    const Xex2OptFileFormatInfo* ff = (const Xex2OptFileFormatInfo*)getOptHeaderPtr(x, XEX_HEADER_FILE_FORMAT_INFO);
+    if (hs >= n || ff == nullptr) return Result::XexFileUnsupported;
+    std::vector<uint8_t> body(x + hs, x + n);
+    if (ff->encryptionType == XEX_ENCRYPTION_NORMAL) {
+        uint8_t iv[16] = {}, key[16];
+        memcpy(key, sec->aesKey, 16);
+        AES_ctx c;
+        AES_init_ctx_iv(&c, Xex2RetailKey, iv); AES_CBC_decrypt_buffer(&c, key, 16);
+        AES_init_ctx_iv(&c, key, iv); AES_CBC_decrypt_buffer(&c, body.data(), body.size() & ~size_t(15));
+    } else if (ff->encryptionType != XEX_ENCRYPTION_NONE) return Result::XexFileInvalid;
+    const uint32_t size = sec->imageSize;
+    if (ff->compressionType == XEX_COMPRESSION_BASIC) {                     // (data, zero) block pairs
+        const Xex2FileBasicCompressionBlock* q = &((const Xex2FileBasicCompressionInfo*)(ff + 1))->firstBlock;
+        const int32_t count = (ff->infoSize / sizeof(Xex2FileBasicCompressionBlock)) - 1;
+        out.assign(x, x + hs); out.resize(hs + (size_t)size);
+        size_t from = 0, to = hs;
+        for (int32_t i = 0; i < count; i++) {
+            const size_t ds = q[i].dataSize, zs = q[i].zeroSize;
+            if (from + ds > body.size() || to + ds > out.size()) return Result::XexFileInvalid;
+            memcpy(&out[to], &body[from], ds); from += ds; to += ds + zs;
+        }
+        return Result::Success;
+    }
+    if (ff->compressionType != XEX_COMPRESSION_NORMAL) return Result::XexFileUnsupported;
+    const auto* info = (const Xex2FileNormalCompressionInfo*)(ff + 1);
+    const Xex2CompressedBlockInfo* b = &info->firstBlock;
+    std::vector<uint8_t> packed; packed.reserve(body.size());
+    size_t at = 0;
+    while (b->blockSize) {
+        const size_t bs = b->blockSize, next = at + bs;
+        if (next > body.size() || bs < 26) return Result::XexFileInvalid;
+        sha1::SHA1 s; uint8_t d[20];
+        s.processBytes(&body[at], bs); s.finalize(d);
+        if (memcmp(d, b->blockHash, 20) != 0) return Result::XexFileInvalid;
+        b = (const Xex2CompressedBlockInfo*)&body[at];
+        for (size_t p = at + 24; p + 2 <= next;) {
+            const size_t k = (body[p] << 8) | body[p + 1]; p += 2;
+            if (!k) break;
+            if (p + k > next) return Result::XexFileInvalid;
+            packed.insert(packed.end(), &body[p], &body[p] + k); p += k;
+        }
+        at = next;
+    }
+    out.assign(x, x + hs); out.resize(hs + (size_t)size);
+    return lzxDecompress(packed.data(), packed.size(), out.data() + hs, size, info->windowSize, nullptr, 0) ? Result::PatchFailed : Result::Success;
+}
+
 XexPatcher::Result XexPatcher::apply(const std::filesystem::path &baseXexPath, const std::filesystem::path &patchXexPath, const std::filesystem::path &newXexPath)
 {
     MemoryMappedFile baseXexFile(baseXexPath);

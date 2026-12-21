@@ -18,6 +18,8 @@
 #define ASURA_FILE_NAME "asura.exe"
 #endif
 
+100 ICON "app.ico"   // the first icon is the one Windows shows for the program
+
 1 VERSIONINFO
 FILEVERSION ASURA_VERSION_NUM
 PRODUCTVERSION ASURA_VERSION_NUM

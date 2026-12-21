@@ -28,7 +28,8 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include "xex_patcher.h"   // thirdparty\xexpatch (XenonRecomp's XEX delta patcher)
-#include "inputguard.h"
+#include "tudelta.h"
+#include <compressapi.h>
 #include "version.h"
 
 #pragma comment(lib, "bcrypt.lib")
@@ -48,13 +49,11 @@ struct KnownFile {
     uint32_t stfsType;          // content type in the package header; 0 for the disc image
 };
 
-// The known-good files. Hashes and sizes are from the copies the recomp was built and tested with (the Redump "World" disc image, title update 1
+// The known-good files. Hashes and sizes are from the copies the recomp was built and tested with (the Redump "World" disc image
 // as the console caches it, the five DLC packages from Xbox Live).
 const KnownFile kSetupFiles[] = {
     { "iso", L"Asura's Wrath disc image (ISO)", L"the game itself: its data and its program (default.xex)", Need::Required,
       8738846720ull, "b94db72ab0dcef88e14f47e820ef42502b3ebca246d50d564776e630287fd423", L"Asura's Wrath (World).iso", 0 },
-    { "tu", L"Title update 1", L"the update the recompiled program was made from (default.xexp in a TU package)", Need::Required,
-      626688ull, "43914d513122c49afa70f051143f4b3b89279e5d9ef05f2ec73abc604c4dc0a0", L"TU_11K620N_000000K000000.0000000000085", 0x000B0000 },
     { "dlc_part4", L"Episode Pack: Part IV (episodes 19-22)", L"DLC: the four episodes after episode 18, which carry the story to its real ending", Need::Recommended,
       1769050112ull, "543e5273cf788cd9c5e47dcc3d629eb8a88f6996f6f46c2269bba800742be787", L"78E95E38A274CA2033EB0517828152A3038C11C943", 2 },
     { "dlc_11_5", L"Episode 11.5", L"DLC: an extra episode between episodes 11 and 12", Need::Optional,
@@ -580,8 +579,8 @@ std::wstring install_verified_dlc(State& st) {
 //   game\disc\                   the disc's files, without $SystemUpdate\ and default.xex (tools\xdvdfs.py did the same)
 //   game\update\                 the UPDATE: drive (empty: the title update holds no data files)
 //   private\default.xex          from the disc
-//   private\default.xexp         from the title update package
-//   private\default_patched.xex  the update applied, decrypted and decompressed (XenonRecomp's XexPatcher, as XenonRecomp made it)
+//   private\default_patched.xex  title update 1's program, decrypted and decompressed, made from default.xex alone (tudelta.h; byte for byte what
+//                                applying the update gives)
 //   private\image.bin            the flat memory image at 0x82000000 (as tools\xexinfo.py makes it)
 // Each step is skipped when its output is already there and right, and every output is checked against the hash of the file the recompiled
 // code was made from.
@@ -589,11 +588,10 @@ std::wstring install_verified_dlc(State& st) {
 struct Derived { const wchar_t* rel; uint64_t size; const char* sha256; };
 const Derived kDerived[] = {
     { L"private\\default.xex", 19644416ull, "c7e324a807a4407239b8fbfabe4377c0623889daa772eadac42c8b8f86782479" },
-    { L"private\\default.xexp", 573440ull, "918cdee90389f27dee0bfe1bdfd758bc52cc4148666dcae1e35a1c0297f2005c" },
     { L"private\\default_patched.xex", 20529152ull, "5c00e0580849cc46119e7003a7caede861b663c70f767f5188e84fd4b31ffbaa" },
     { L"private\\image.bin", 20512768ull, "0d97444aff937e52164c45dc23cb561fae9ee60e958f61f47a92d4c0df0b1759" },
 };
-enum { kDefaultXex, kXexp, kPatched, kImage };
+enum { kDefaultXex, kPatched, kImage };
 
 bool derived_ok(State& st, int k) {
     const std::wstring p = st.root + L"\\" + kDerived[k].rel;
@@ -729,7 +727,20 @@ bool xex_image(const std::vector<uint8_t>& x, std::vector<uint8_t>& img, std::ws
     return true;
 }
 
-// Unpacks the verified disc image and title update. log gets a line per step.
+// tudelta.lzms (resource 2), packed with Windows' own LZMS compression
+bool load_tudelta(std::vector<uint8_t>& out) {
+    HRSRC r = FindResourceW(nullptr, MAKEINTRESOURCEW(2), MAKEINTRESOURCEW(10)); HGLOBAL g = r ? LoadResource(nullptr, r) : nullptr;
+    const void* p = g ? LockResource(g) : nullptr; const SIZE_T n = p ? SizeofResource(nullptr, r) : 0;
+    DECOMPRESSOR_HANDLE h = nullptr; SIZE_T want = 0;
+    if (!n || !CreateDecompressor(COMPRESS_ALGORITHM_LZMS, nullptr, &h)) return false;
+    Decompress(h, p, n, nullptr, 0, &want);
+    bool ok = want && want < (128u << 20);
+    if (ok) { out.resize(want); ok = Decompress(h, p, n, out.data(), want, &want) && want == out.size(); }
+    CloseDecompressor(h);
+    return ok;
+}
+
+// Unpacks the verified disc image and makes the updated program from it. log gets a line per step.
 bool unpack_game(State& st, std::wstring& log, std::wstring& err) {
     const std::wstring priv = st.root + L"\\private", game = st.root + L"\\game";
     make_dirs(priv); make_dirs(game + L"\\update");
@@ -773,35 +784,23 @@ bool unpack_game(State& st, std::wstring& log, std::wstring& err) {
         if (!MoveFileExW(tmp.c_str(), dir.c_str(), 0)) { err = L"cannot move the disc's files into place"; remove_tree(tmp); return false; }
         log += L"  - game\\disc: " + std::to_wstring(files) + L" files, " + gb(total) + L"\n";
     }
-    // 3. default.xexp from the title update
-    if (derived_ok(st, kXexp)) log += L"  - private\\default.xexp: already there\n";
-    else {
-        const std::wstring tmp = priv + L"\\tu.tmp", p = priv + L"\\default.xexp";
-        pr.line1(L"Unpacking the title update...");
-        if (!extract_stfs(st.found[1].path, tmp, &pr, err)) return false;
-        const bool moved = MoveFileExW((tmp + L"\\default.xexp").c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
-        remove_tree(tmp);
-        if (!moved) { err = L"the title update package has no default.xexp"; return false; }
-        st.cache.erase(lower(p));
-        if (!derived_ok(st, kXexp)) { err = L"private\\default.xexp is not the update this build was made from"; return false; }
-        log += L"  - private\\default.xexp: written\n";
-    }
-    // 4. the update applied
+    // 3. the updated program, made from the disc's own (tudelta.h): the title update itself isn't needed
     std::vector<uint8_t> patched;
     const std::wstring patchedPath = priv + L"\\default_patched.xex";
     if (derived_ok(st, kPatched)) { log += L"  - private\\default_patched.xex: already there\n"; if (!derived_ok(st, kImage) && !read_file(patchedPath, patched)) { err = L"cannot read " + patchedPath; return false; } }
     else {
-        pr.line1(L"Applying the title update...");
-        std::vector<uint8_t> xex, xexp;
-        if (!read_file(priv + L"\\default.xex", xex) || !read_file(priv + L"\\default.xexp", xexp)) { err = L"cannot read private\\default.xex / default.xexp"; return false; }
-        const XexPatcher::Result r = XexPatcher::apply(xex.data(), xex.size(), xexp.data(), xexp.size(), patched, false);
-        if (r != XexPatcher::Result::Success) { err = L"applying the title update failed (XexPatcher result " + std::to_wstring((int)r) + L")"; return false; }
+        pr.line1(L"Preparing the game's program...");
+        std::vector<uint8_t> xex, flat, delta;
+        if (!read_file(priv + L"\\default.xex", xex)) { err = L"cannot read private\\default.xex"; return false; }
+        const XexPatcher::Result r = XexPatcher::unpack(xex.data(), xex.size(), flat);
+        if (r != XexPatcher::Result::Success) { err = L"cannot unpack private\\default.xex (result " + std::to_wstring((int)r) + L")"; return false; }
+        if (!load_tudelta(delta) || !tudelta::apply(flat, delta, patched)) { err = L"setup's own data for the updated program is damaged: download the release again"; return false; }
         if (!replace_file(patchedPath, patched.data(), patched.size())) { err = L"cannot write " + patchedPath; return false; }
         st.cache.erase(lower(patchedPath));
         if (!derived_ok(st, kPatched)) { err = L"private\\default_patched.xex does not match the one this build was made from"; return false; }
         log += L"  - private\\default_patched.xex: written\n";
     }
-    // 5. the memory image
+    // 4. the memory image
     if (derived_ok(st, kImage)) log += L"  - private\\image.bin: already there\n";
     else {
         std::vector<uint8_t> img;
@@ -816,9 +815,9 @@ bool unpack_game(State& st, std::wstring& log, std::wstring& err) {
     return true;
 }
 
-// Whether everything unpack_game makes is in place (reads the disc image's directory and hashes the four private files, through the cache).
+// Whether everything unpack_game makes is in place (reads the disc image's directory and hashes the private files, through the cache).
 bool game_unpacked(State& st) {
-    for (int k = 0; k < 4; k++) if (!derived_ok(st, k)) return false;
+    for (int k = 0; k < (int)std::size(kDerived); k++) if (!derived_ok(st, k)) return false;
     if (st.found[0].status != Status::Verified) return exists(st.root + L"\\game\\disc\\BCGame");
     HANDLE iso = CreateFileW(st.found[0].path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
     if (iso == INVALID_HANDLE_VALUE) return false;
@@ -843,7 +842,8 @@ int identify(State& st, const std::wstring& path, Progress* pr, std::wstring& wh
     uint8_t hdr[0x400] = {}; DWORD got = 0;
     if (h != INVALID_HANDLE_VALUE) { ReadFile(h, hdr, sizeof hdr, &got, nullptr); CloseHandle(h); }
     if (got == sizeof hdr && (!memcmp(hdr, "LIVE", 4) || !memcmp(hdr, "PIRS", 4) || !memcmp(hdr, "CON ", 4)))
-        why = be32(hdr + 0x360) == kTitleId ? L"an Asura's Wrath package this recomp doesn't know (another version?)" : L"a content package for another game";
+        why = be32(hdr + 0x360) == kTitleId && be32(hdr + 0x344) == 0x000B0000 ? L"the title update: no longer needed, setup makes the updated program from the disc image"
+            : be32(hdr + 0x360) == kTitleId ? L"an Asura's Wrath package this recomp doesn't know (another version?)" : L"a content package for another game";
     else why = L"not an Xbox 360 content package";
     return -1;
 }
@@ -929,7 +929,7 @@ int run_unpack(State& st) {
     quick_search(st);
     st.save();
     fputs(utf8(summary(st, false)).c_str(), stdout);
-    if (!st.allRequired()) { puts("The disc image and the title update must both be verified first."); return 1; }
+    if (!st.allRequired()) { puts("The disc image must be verified first."); return 1; }
     if (st.root.size() > ASURA_MAX_ROOT_LEN) { printf("The data folder's path is too long (%zu characters, at most %d): move it somewhere shorter.\n", st.root.size(), ASURA_MAX_ROOT_LEN); return 1; }
     std::wstring log, err;
     const DWORD t0 = GetTickCount();
@@ -976,7 +976,7 @@ int run_check(State& st, const std::vector<std::wstring>& folders, bool drives, 
 
 
 // ------------------------------------------------------------------------------------------------------------------------------------------------
-// The setup window: a row per file (path box, Browse..., a red/green status), drag and drop, OK once the disc image and the title update are
+// The setup window: a row per file (path box, Browse..., a red/green status), drag and drop, OK once the disc image is
 // verified or already installed. Searching, checking and unpacking run on a worker thread on a copy of the state; results come back as
 // messages and are merged on the window's thread, which alone owns the real State.
 // ------------------------------------------------------------------------------------------------------------------------------------------------
@@ -1060,7 +1060,7 @@ void worker() {
         case Job::Install: {
             std::wstring log, err;
             bool ok = true;
-            if (s.found[0].status == Status::Verified && s.found[1].status == Status::Verified && !game_unpacked(s)) ok = unpack_game(s, log, err);
+            if (s.found[0].status == Status::Verified && !game_unpacked(s)) ok = unpack_game(s, log, err);
             if (ok) log += install_verified_dlc(s);
             r->ok = ok; r->log = log; r->why = err; r->cancelled = g_cancel.load();
             r->gameInstalled = game_unpacked(s);
@@ -1367,7 +1367,6 @@ int run_window(State& st) {
                              nullptr, nullptr, wc.hInstance, nullptr);
     if (!h) return 1;
     std::thread(worker).detach();
-    input_guard_install(false);   // no Alt+Tab from Steam's controller chords while setup is in front; the controller may still move the mouse
     { Job j; j.kind = Job::Startup; j.snap = st; enqueue(std::move(j)); }
     ShowWindow(h, SW_SHOW);
     MSG m;

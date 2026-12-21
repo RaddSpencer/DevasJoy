@@ -10,7 +10,7 @@
 ---
 
 > [!IMPORTANT]
-> **Deva's Joy contains no game data.** You need your own copy of *Asura's Wrath* for Xbox 360 (the disc image and title update 1),
+> **Deva's Joy contains no game data.** You need your own copy of *Asura's Wrath* for Xbox 360 (the disc image),
 > plus any DLC you want to play. The setup program checks your files and unpacks them on your own PC.
 
 > [!NOTE]
@@ -76,16 +76,15 @@ so the file names don't matter.
 | File | Needed | Usual name | Size (bytes) | SHA-256 |
 |---|---|---|---|---|
 | Disc image | **Required** | `Asura's Wrath (World).iso` | 8,738,846,720 | `b94db72ab0dcef88e14f47e820ef42502b3ebca246d50d564776e630287fd423` |
-| Title update 1 | **Required** | `TU_11K620N_000000K000000.0000000000085` | 626,688 | `43914d513122c49afa70f051143f4b3b89279e5d9ef05f2ec73abc604c4dc0a0` |
 | Episode Pack: Part IV | Strongly recommended | `78E95E38A274CA2033EB0517828152A3038C11C943` | 1,769,050,112 | `543e5273cf788cd9c5e47dcc3d629eb8a88f6996f6f46c2269bba800742be787` |
 | Episode 11.5 | Optional | `8A6811EC2255FE171FAF9E4372B23B1B0581E4CA43` | 1,163,853,824 | `17c6b0f27d9c6d67c6693dd3712f3fb2d9bc2837d226c418302b3141b8c22ae2` |
 | Episode 15.5 | Optional | `E2AFB00ED67E4B55C63F8DA33C0F8783F88E29B843` | 1,322,115,072 | `69c8d489c295086b755ac635a4c9279e394cb893a817e31cffd7580d00efff16` |
 | Lost Episode 1 | Optional | `981ED33639F0A6275BA34BDD2E3D276C16F94A6D43` | 164,962,304 | `3a1315c5cbf102da29b9a55ff591be36cfebb2c64b5eade9b116b59eed24e089` |
 | Lost Episode 2 | Optional | `F56F8734F04D89EAB07E9003A7F48DE046DA57B743` | 251,736,064 | `9fa7e282990404043b94d8f07ae53c8a6457474dd8a8becceb5e69f9d07d5a37` |
 
-**Why the title update is required:** the update changes only one function in the game (it closes a leaked Xbox Live marketplace handle),
-but every function after it moved in memory. The recompiled code was made from the updated executable, so it needs exactly that executable.
-Details are in [NOTES.md](NOTES.md#what-the-title-update-changes).
+**Title update 1 is not needed.** The update changes only one function in the game (it closes a leaked Xbox Live marketplace handle), but
+every function after it moved in memory, and the recompiled code follows the updated program. Setup makes that program from your disc image
+and checks that it matches the updated one exactly. Details are in [NOTES.md](NOTES.md#what-the-title-update-changes).
 
 **Why Part IV is strongly recommended:** episodes 19-22 follow episode 18 and carry the story to its real ending. Without them the game
 stops short.
@@ -98,7 +97,7 @@ stops short.
    (its folder, Xenia's content folder, Downloads, Desktop and Documents), and **Search a folder...** looks wherever you point it.
    - **Green** means verified, or already installed.
    - **Red** means missing, or a different file (another version of the game or a damaged dump).
-   - **OK** stays greyed out until the disc image and the title update are green.
+   - **OK** stays greyed out until the disc image is green.
 4. Press **OK**. Setup unpacks the game and the DLC into the folder (a minute or so on an SSD), and offers to start the game.
 5. On the first start the game reads its shaders from your game files and compiles them, with a progress screen. That takes a few minutes,
    once. Later starts go straight in. The first start after an update compiles once more.
@@ -130,6 +129,8 @@ stops short.
 | Button Labels | Xbox, PlayStation or Switch prompts |
 | Show FPS | A small frame-rate counter |
 | Skip Splash Screens | Skips the logos at start |
+| Sound volumes | Music, voices, and effects with everything else, each 0-100% (launcher only; restart to apply) |
+| Burst gauge at start | 0-99%: how full the gauge is when a gameplay section begins (launcher only; restart to apply) |
 | Story Mode | On, Off or Custom, with its two parts, **Invincibility** and **Automatic QTEs**, as their own rows |
 
 Settings are saved to `asura.ini` in the game folder. Saves go to `saves\`.

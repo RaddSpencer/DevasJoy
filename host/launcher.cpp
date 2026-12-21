@@ -1,4 +1,4 @@
-// asura_launcher.exe: a small window before the game. Every setting of the in-game Options overlay, the language the game runs in, and buttons to
+// asura_launcher.exe: a small window before the game. Every setting of the in-game Options overlay, the sound volumes, the Burst gauge's start, the language the game runs in, and buttons to
 // play (optionally with a log) or open setup. Settings are asura.ini (settings_ini.h), the same file the overlay reads and writes, saved on each change.
 // Its own program, like asura_setup.exe: it builds without the recompiled code and starts asura.exe from its own folder.
 #define NOMINMAX
@@ -43,6 +43,7 @@ bool game_ready() {
 enum Id {
     idLanguage = 100, idRes, idOut, idRate, idVsync, idGamma, idAA, idMsaa, idTex, idButtons,
     idShowFps, idSkip, idInvincible, idQte, idLog, idPlay = 1, idClose = 2, idSetup = 300, idFolder,
+    idVolMusic = 200, idVolVoice, idVolSfx, idBurst,   // sliders
 };
 
 struct Ui {
@@ -53,6 +54,7 @@ struct Ui {
     HBITMAP logo = nullptr; int logoW = 0, logoH = 0;  // premultiplied BGRA, already at its size on screen
     HWND combo[16] = {};                         // by Id - idLanguage
     HWND check[16] = {};
+    HWND slider[4] = {}, value[4] = {};          // by Id - idVolMusic, and the number beside each
     std::vector<HWND> labels, heads;
     HWND play = nullptr, close = nullptr, setup = nullptr, folder = nullptr;
     std::vector<std::string> langKeys;           // combo index -> ini value
@@ -113,6 +115,13 @@ int sel(int id) { return (int)SendMessageW(g.combo[id - idLanguage], CB_GETCURSE
 bool checked(int id) { return SendMessageW(g.check[id - idLanguage], BM_GETCHECK, 0, 0) == BST_CHECKED; }
 void set_check(int id, bool on) { SendMessageW(g.check[id - idLanguage], BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0); }
 
+void show_value(int id) {
+    const int v = (int)SendMessageW(g.slider[id - idVolMusic], TBM_GETPOS, 0, 0);
+    SetWindowTextW(g.value[id - idVolMusic], id == idBurst && v == 0 ? L"Off" : (std::to_wstring(v) + L"%").c_str());
+}
+void set_slider(int id, int v) { SendMessageW(g.slider[id - idVolMusic], TBM_SETPOS, TRUE, v); show_value(id); }
+int slider(int id) { return (int)SendMessageW(g.slider[id - idVolMusic], TBM_GETPOS, 0, 0); }
+
 // Settings -> controls
 void show_settings() {
     const asura_ini::Settings& s = g.s;
@@ -153,6 +162,7 @@ void show_settings() {
     fill(g.combo[idTex - idLanguage], { L"As the game sets it", L"Bilinear", L"Trilinear", L"Anisotropic 2x", L"Anisotropic 4x", L"Anisotropic 8x", L"Anisotropic 16x" }, s.texfilter);
     fill(g.combo[idButtons - idLanguage], { L"Xbox", L"PlayStation", L"Switch" }, s.buttons == 2 ? 1 : s.buttons == 3 ? 2 : 0);
     set_check(idShowFps, s.showfps); set_check(idSkip, s.skipintro); set_check(idInvincible, s.invincible); set_check(idQte, s.qteskip);
+    set_slider(idVolMusic, s.volmusic); set_slider(idVolVoice, s.volvoice); set_slider(idVolSfx, s.volsfx); set_slider(idBurst, s.burststart);
 }
 
 void show_language_note() {
@@ -178,13 +188,14 @@ void read_controls() {
     s.texfilter = std::clamp(sel(idTex), 0, 6);
     s.buttons = sel(idButtons) == 1 ? 2 : sel(idButtons) == 2 ? 3 : 0;
     s.showfps = checked(idShowFps); s.skipintro = checked(idSkip); s.invincible = checked(idInvincible); s.qteskip = checked(idQte);
+    s.volmusic = slider(idVolMusic); s.volvoice = slider(idVolVoice); s.volsfx = slider(idVolSfx); s.burststart = slider(idBurst);
     if (!asura_ini::save(g_root, s))
         SetWindowTextW(g.hint, L"Could not write asura.ini: is the folder writable? (Not in Program Files.)");
 }
 
 void refresh_status() {
     g.ready = game_ready();
-    SetWindowTextW(g.status, g.ready ? L"Game files: ready. Settings are saved as you change them (asura.ini); the in-game Options menu (Back / F1 on the title screen) has the same ones."
+    SetWindowTextW(g.status, g.ready ? L"Game files: ready. Settings are saved as you change them (asura.ini); the in-game Options menu (Back / F1 on the title screen) has most of them."
                                      : L"Game files: not set up yet. Choose \"Set up game files...\" to give setup your own copy of the game.");
     EnableWindow(g.play, g.ready);
     SetWindowTextW(g.setup, g.ready ? L"Add DLC / setup..." : L"Set up game files...");
@@ -220,6 +231,8 @@ const Row kLeft[] = {
     { 1, L"Internal resolution", idRes, false }, { 1, L"Output resolution (fullscreen)", idOut, false }, { 1, L"Frame rate", idRate, false },
     { 1, L"Vsync", idVsync, false }, { 1, L"Gamma", idGamma, false }, { 1, L"Anti-aliasing", idAA, false }, { 1, L"Multisampling (MSAA)", idMsaa, false },
     { 1, L"Texture filtering", idTex, false },
+    { 0, L"Sound", 0, false },
+    { 4, L"Music", idVolMusic, false }, { 4, L"Voices", idVolVoice, false }, { 4, L"Effects and everything else", idVolSfx, false },
 };
 const Row kRight[] = {
     { 0, L"Game", 0, false },
@@ -227,6 +240,7 @@ const Row kRight[] = {
     { 3, L"Show FPS", idShowFps, true }, { 3, L"Skip splash screens", idSkip, true },
     { 0, L"Story Mode", 0, false },
     { 3, L"Invincibility (no damage)", idInvincible, true }, { 3, L"Automatic QTEs (no prompts)", idQte, true },
+    { 4, L"Burst gauge at start", idBurst, false },
 };
 
 void layout() {
@@ -244,6 +258,13 @@ void layout() {
             if (r.labelId == 0) { if (i) y += px(8); MoveWindow(g.heads[hi++], x, y, colW, px(22), TRUE); y += px(26); continue; }
             if (r.labelId == 2) { MoveWindow(g.langNote, x + labW, y - px(4), colW - labW, px(20), TRUE); y += px(20); continue; }
             if (r.isCheck) { MoveWindow(g.check[r.ctl - idLanguage], x, y, colW, ctlH, TRUE); y += rowH; continue; }
+            if (r.labelId == 4) {
+                const int k = r.ctl - idVolMusic, lw = std::max(labW, px(140));
+                MoveWindow(g.labels[li++], x, y + px(3), lw - px(4), px(20), TRUE);
+                MoveWindow(g.slider[k], x + lw, y, colW - lw - px(48), ctlH, TRUE);
+                MoveWindow(g.value[k], x + colW - px(44), y + px(3), px(44), px(20), TRUE);
+                y += rowH; continue;
+            }
             MoveWindow(g.labels[li++], x, y + px(3), labW - px(8), px(20), TRUE);
             MoveWindow(g.combo[r.ctl - idLanguage], x + labW, y, colW - labW, px(300), TRUE);
             y += rowH;
@@ -276,12 +297,19 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 const Row& r = rows[i];
                 if (r.labelId == 0) { HWND t = child(L"STATIC", r.label, SS_LEFT, -1); SendMessageW(t, WM_SETFONT, (WPARAM)g.bold, TRUE); g.heads.push_back(t); }
                 else if (r.labelId == 2) { g.langNote = child(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, -1); }
+                else if (r.labelId == 4) {
+                    const int k = r.ctl - idVolMusic, top = r.ctl == idBurst ? 99 : 100;
+                    g.labels.push_back(child(L"STATIC", r.label, SS_LEFT, -1));
+                    g.slider[k] = child(TRACKBAR_CLASSW, r.label, WS_TABSTOP | TBS_HORZ | TBS_NOTICKS, r.ctl);
+                    SendMessageW(g.slider[k], TBM_SETRANGE, TRUE, MAKELPARAM(0, top)); SendMessageW(g.slider[k], TBM_SETPAGESIZE, 0, 10);
+                    g.value[k] = child(L"STATIC", L"", SS_RIGHT, -1);
+                }
                 else if (r.isCheck) g.check[r.ctl - idLanguage] = child(L"BUTTON", r.label, WS_TABSTOP | BS_AUTOCHECKBOX, r.ctl);
                 else { g.labels.push_back(child(L"STATIC", r.label, SS_LEFT, -1)); g.combo[r.ctl - idLanguage] = child(WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, r.ctl); }
             }
         };
         build(kLeft, std::size(kLeft)); build(kRight, std::size(kRight));
-        g.hint = child(L"STATIC", L"Internal resolution, frame rate, MSAA and language take effect when the game starts.", SS_LEFT | SS_NOPREFIX, -1);
+        g.hint = child(L"STATIC", L"Internal resolution, frame rate, MSAA, language, sound volumes and the Burst gauge take effect when the game starts.", SS_LEFT | SS_NOPREFIX, -1);
         g.check[idLog - idLanguage] = child(L"BUTTON", L"Record a log (logs folder), for reporting a problem", WS_TABSTOP | BS_AUTOCHECKBOX, idLog);
         g.setup = child(L"BUTTON", L"Set up game files...", WS_TABSTOP | BS_PUSHBUTTON, idSetup);
         g.folder = child(L"BUTTON", L"Open folder", WS_TABSTOP | BS_PUSHBUTTON, idFolder);
@@ -310,6 +338,13 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         SetBkColor(dc, GetSysColor(COLOR_WINDOW));
         SetTextColor(dc, (HWND)lp == g.langNote || (HWND)lp == g.hint ? RGB(100, 100, 100) : (HWND)lp == g.status && !g.ready ? RGB(200, 30, 30) : GetSysColor(COLOR_WINDOWTEXT));
         return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
+    }
+    case WM_HSCROLL: {                                // a slider: the number follows it, saved when it is let go
+        const int id = lp ? GetDlgCtrlID((HWND)lp) : 0;
+        if (id < idVolMusic || id > idBurst) break;
+        show_value(id);
+        if (LOWORD(wp) != TB_THUMBTRACK) read_controls();
+        return 0;
     }
     case WM_APP + 1: ShowWindow(h, SW_SHOW); SetForegroundWindow(h); refresh_status(); return 0;   // setup closed
     case WM_COMMAND: {
@@ -341,7 +376,7 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES }; InitCommonControlsEx(&icc);
+    INITCOMMONCONTROLSEX icc{ sizeof(icc), ICC_STANDARD_CLASSES | ICC_BAR_CLASSES }; InitCommonControlsEx(&icc);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);   // WIC, for the logo
     find_root();
     g.dpi = (int)GetDpiForSystem();
@@ -349,7 +384,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW); wc.hbrBackground = GetSysColorBrush(COLOR_WINDOW); wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
     RegisterClassW(&wc);
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    RECT r{ 0, 0, px(860), px(590) }; AdjustWindowRectExForDpi(&r, style, FALSE, 0, g.dpi);
+    RECT r{ 0, 0, px(860), px(715) }; AdjustWindowRectExForDpi(&r, style, FALSE, 0, g.dpi);
     HWND h = CreateWindowExW(0, wc.lpszClassName, kTitle, style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     if (!h) return 1;
     ShowWindow(h, SW_SHOW);

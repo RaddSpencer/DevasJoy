@@ -372,7 +372,7 @@ int main(int argc, char** argv) {
         char exe[MAX_PATH]; GetModuleFileNameA(nullptr, exe, MAX_PATH);
         std::string setup = exe; setup = setup.substr(0, setup.find_last_of('\\')) + "\\asura_setup.exe";
         if (GetFileAttributesA(setup.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            if (MessageBoxA(nullptr, "The game files are not set up yet.\n\nOpen setup now? It needs your own copy of Asura's Wrath (the disc image and title update).",
+            if (MessageBoxA(nullptr, "The game files are not set up yet.\n\nOpen setup now? It needs your own copy of Asura's Wrath (the disc image).",
                             ASURA_TITLE, MB_OKCANCEL | MB_ICONINFORMATION) == IDOK)
                 ShellExecuteA(nullptr, "open", setup.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         } else {

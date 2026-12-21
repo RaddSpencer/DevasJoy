@@ -3,7 +3,9 @@
 #include <windows.h>
 #include <cmath>
 #include <atomic>
+#include <algorithm>
 #include <map>
+#include <set>
 #include <string>
 #include <mutex>
 
@@ -115,20 +117,33 @@ void physwatch_tick() {
 // scene info and r31 = the view: squared distance from the view origin (+880) to the bounds box (+16 origin, +28 extent);
 // culled when beyond min(+48 * c * c, view +208), c the float at 832AC300, or nearer than +44, or the +60 test. Logs the inputs.
 static float rdf(uint32_t a) { uint32_t w = rd32(a); float f; memcpy(&f, &w, 4); return f; }
+std::string ue_component_template(uint32_t comp);                           // uescript.cpp
 static thread_local uint32_t t_distPrim = 0;
+static bool dist_only(const char* only, const std::string& name) {         // ASURA_DISTONLY: texts separated by '|'
+    if (name.empty()) return false;
+    for (const char* p = only; *p;) {
+        const char* e = strchr(p, '|'); const std::string t(p, e ? e - p : strlen(p));
+        if (!t.empty() && name.find(t) != std::string::npos) return true;
+        if (!e) break; p = e + 1;
+    }
+    return false;
+}
 PPC_FUNC_IMPL(__imp__sub_8273D208);
 PPC_FUNC(sub_8273D208) {
     static long long first = -2, last = -2;
-    if (first == -2) { first = last = -1; if (const char* e = getenv("ASURA_DISTDUMP")) sscanf(e, "%lld,%lld", &first, &last); }
-    const long long f = (long long)gpu_frame_number();
-    if (f >= first && f <= last && ctx.r4.u32) {
+    static bool rel = false;                                                // "+first,last": frames after ASURA_SHOTAFTERFILE's file opens
+    if (first == -2) { first = last = -1; if (const char* e = getenv("ASURA_DISTDUMP")) { rel = e[0] == '+'; sscanf(e + rel, "%lld,%lld", &first, &last); } }
+    extern std::atomic<int64_t> g_shotFileFrame;
+    const long long f = (long long)gpu_frame_number() - (rel ? (g_shotFileFrame.load() >= 0 ? g_shotFileFrame.load() : (1ll << 40)) : 0);
+    static const char* kOnly = getenv("ASURA_DISTONLY");                   // only components whose particle template's name holds this text
+    if (f >= first && f <= last && ctx.r4.u32 && (!kOnly || dist_only(kOnly, ue_component_template(rd32(rd32(ctx.r4.u32) + 8))))) {
         const uint32_t prim = ctx.r4.u32, self = ctx.r3.u32, view = rd32(self + 80);
         const float ox = rdf(prim + 16), oy = rdf(prim + 20), oz = rdf(prim + 24), ex = rdf(prim + 28), ey = rdf(prim + 32), ez = rdf(prim + 36);
         const float vx = rdf(view + 880), vy = rdf(view + 884), vz = rdf(view + 888);
         auto axis = [](float v, float o, float e) { return v < o - e ? o - e - v : (v > o + e ? v - o - e : 0.0f); };
         const float dx = axis(vx, ox, ex), dy = axis(vy, oy, ey), dz = axis(vz, oz, ez), d2 = dx * dx + dy * dy + dz * dz;
-        fprintf(stderr, "[dist] f=%lld prim=%08X origin=%g,%g,%g extent=%g,%g,%g view=%g,%g,%g dist=%g min+44=%g max+48=%g +60=%g c=%g view+208=%g flags+76=%u r5=%u\n",
-                f, prim, ox, oy, oz, ex, ey, ez, vx, vy, vz, sqrtf(d2), rdf(prim + 44), rdf(prim + 48), rdf(prim + 60), rdf(0x832AC300), rdf(self + 208), rd32(prim + 76), ctx.r5.u32);
+        fprintf(stderr, "[dist] %s f=%lld prim=%08X origin=%g,%g,%g extent=%g,%g,%g view=%g,%g,%g dist=%g min+44=%g max+48=%g +60=%g c=%g view+208=%g flags+76=%u r5=%u\n",
+                kOnly ? ue_component_template(rd32(rd32(prim) + 8)).c_str() : "", f, prim, ox, oy, oz, ex, ey, ez, vx, vy, vz, sqrtf(d2), rdf(prim + 44), rdf(prim + 48), rdf(prim + 60), rdf(0x832AC300), rdf(self + 208), rd32(prim + 76), ctx.r5.u32);
         t_distPrim = prim;
         __imp__sub_8273D208(ctx, base);
         t_distPrim = 0;
@@ -136,13 +151,193 @@ PPC_FUNC(sub_8273D208) {
     }
     __imp__sub_8273D208(ctx, base);
 }
+// ASURA_VIEWWATCH=<count>: the first time a view's flag word (+3912) has 0x08000000 ("ignore existing queries") without 0x04000000, watch that
+// word: log <count> writes that change it (host code address, guest lr, old and new value), then stop.
+static uint32_t g_vwWord = 0; static std::atomic<int> g_vwLeft{0};
+static thread_local bool t_vwStep = false; static thread_local uint32_t t_vwOld = 0; static thread_local uintptr_t t_vwRip = 0; static thread_local bool t_vwHit = false;
+static void vw_protect(DWORD prot) { DWORD old; VirtualProtect(g_base + (g_vwWord & ~0xFFFu), 0x1000, prot, &old); }
+static LONG CALLBACK vw_handler(PEXCEPTION_POINTERS ep) {
+    if (!g_vwWord) return EXCEPTION_CONTINUE_SEARCH;
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2 && ep->ExceptionRecord->ExceptionInformation[0] == 1 && !t_vwStep) {
+        uint8_t* a = (uint8_t*)ep->ExceptionRecord->ExceptionInformation[1];
+        if (a >= g_base + (g_vwWord & ~0xFFFu) && a < g_base + (g_vwWord & ~0xFFFu) + 0x1000) {
+            const uint32_t ga = (uint32_t)(a - g_base);
+            t_vwHit = ga + 8 > g_vwWord && ga < g_vwWord + 4;
+            t_vwOld = rd32(g_vwWord); t_vwRip = ep->ContextRecord->Rip;
+            vw_protect(PAGE_READWRITE);
+            ep->ContextRecord->EFlags |= 0x100; t_vwStep = true;
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+    }
+    if (code == EXCEPTION_SINGLE_STEP && t_vwStep) {
+        t_vwStep = false;
+        if (t_vwHit && rd32(g_vwWord) != t_vwOld) {
+            static const uintptr_t mod = (uintptr_t)GetModuleHandleA(nullptr);
+            fprintf(stderr, "[viewwatch] f=%llu %08X: %08X -> %08X at host +%llX, guest lr=%08X\n", (unsigned long long)gpu_frame_number(), g_vwWord, t_vwOld, rd32(g_vwWord),
+                    (unsigned long long)(t_vwRip - mod), g_ctx ? (uint32_t)g_ctx->lr : 0);
+            if (--g_vwLeft <= 0) { vw_protect(PAGE_READWRITE); g_vwWord = 0; return EXCEPTION_CONTINUE_EXECUTION; }
+        }
+        vw_protect(PAGE_READONLY);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+static void view_watch(uint32_t view) {                                    // ASURA_VIEWWATCH=<writes per word>[,+<frames after ASURA_SHOTAFTERFILE's file>]
+    static int kN = -1; static long long kFrom = 0; static bool kRel = false;
+    if (kN < 0) { kN = 0; if (const char* e = getenv("ASURA_VIEWWATCH")) { kN = atoi(e); if (const char* c = strchr(e, ',')) { kRel = c[1] == '+'; kFrom = atoll(c + 1 + kRel); } } }
+    if (!kN || (rd32(view + 3912) & 0x0C000000u) != 0x08000000u || g_vwWord == view + 3912) return;
+    extern std::atomic<int64_t> g_shotFileFrame;
+    const long long f = (long long)gpu_frame_number();
+    if (kRel ? (g_shotFileFrame.load() < 0 || f < g_shotFileFrame.load() + kFrom) : f < kFrom) return;
+    static std::mutex m; std::lock_guard<std::mutex> g(m);
+    static int words = 0; static bool handler = false;
+    if (words >= 8) return;
+    if (g_vwWord) vw_protect(PAGE_READWRITE);
+    if (!handler) { handler = true; AddVectoredExceptionHandler(1, vw_handler); }
+    words++; g_vwLeft = kN; g_vwWord = view + 3912;
+    fprintf(stderr, "[viewwatch] f=%llu view %08X flags %08X: watching (lr %08X)\n", (unsigned long long)f, view, rd32(view + 3912), g_ctx ? (uint32_t)g_ctx->lr : 0);
+    vw_protect(PAGE_READONLY);
+}
+// ASURA_CAMCUTLOG=+<from>,<count> (frames after ASURA_SHOTAFTERFILE's file): UE3's large-camera-movement test (sub_8273D000: view, its view
+// state's previous view matrix (+576) and origin (+640), f1 rotation threshold in degrees, f2 distance). True makes the view a camera cut:
+// it ignores its occlusion queries, so nothing in it is "surely visible" and no LastRenderTime is stamped.
+PPC_FUNC_IMPL(__imp__sub_8273D000);
+PPC_FUNC(sub_8273D000) {
+    static long long from = -1, count = 0;
+    if (from < 0) { from = 1ll << 40; if (const char* e = getenv("ASURA_CAMCUTLOG")) sscanf(e + (e[0] == '+'), "%lld,%lld", &from, &count); }
+    extern std::atomic<int64_t> g_shotFileFrame;
+    const long long f = (long long)gpu_frame_number() - g_shotFileFrame.load();
+    const bool log = g_shotFileFrame.load() >= 0 && f >= from && f < from + count;
+    const uint32_t view = ctx.r3.u32, pm = ctx.r4.u32, po = ctx.r5.u32; const double rot = ctx.f1.f64, dist = ctx.f2.f64;
+    __imp__sub_8273D000(ctx, base);
+    if (!log) return;
+    float d[3];
+    for (int i = 0; i < 3; i++) d[i] = rdf(view + 96 + i * 4) * rdf(pm + i * 4) + rdf(view + 112 + i * 4) * rdf(pm + 16 + i * 4) + rdf(view + 128 + i * 4) * rdf(pm + 32 + i * 4);
+    fprintf(stderr, "[camcut] +%lld view %08X state %08X -> %u: rot %.2f deg dist %.1f; axis dots %.4f %.4f %.4f; origin (%.1f,%.1f,%.1f) was (%.1f,%.1f,%.1f); row0 %.3f %.3f %.3f %.3f\n", f, view, pm - 576, ctx.r3.u32,
+            rot, dist, d[0], d[1], d[2], rdf(view + 880), rdf(view + 884), rdf(view + 888), rdf(po), rdf(po + 4), rdf(po + 8), rdf(view + 96), rdf(view + 100), rdf(view + 104), rdf(view + 108));
+}
+// FSceneView's constructor (its camera-cut flag is stored at +1272): the fix below; ASURA_VIEWLOG also logs each view built as a cut, with the caller.
+PPC_FUNC_IMPL(__imp__sub_82721FF0);
+PPC_FUNC(sub_82721FF0) {
+    const uint32_t view = ctx.r3.u32, lr = (uint32_t)ctx.lr;
+    __imp__sub_82721FF0(ctx, base);
+    // PlayerController.bCameraCut (+888, 0x00040000): a cinematic's director track sets it when it switches cameras (sub_824F0760) and the
+    // engine's tick clears it at the end of the frame (sub_8241ED48). In BC-S140_STE_B0110 (episode 13) it is set again every frame, so every
+    // view is a camera cut: it ignores its occlusion queries, nothing in it is surely visible, no LastRenderTime is stamped, and particle
+    // systems go to sleep after SecondsBeforeInactive (the energy stream). Keep the flag on the first of a run of frames; after that the
+    // engine's own test (sub_8273D000: a camera jump or turn) catches the cuts. ASURA_CAMCUTEVERYFRAME=1 restores the old way.
+    static const bool kEveryFrame = getenv("ASURA_CAMCUTEVERYFRAME") && atoi(getenv("ASURA_CAMCUTEVERYFRAME"));
+    if (lr == 0x825B4290u && !kEveryFrame) {
+        static uint64_t start = 0, last = 0;
+        const uint64_t fr = gpu_frame_number();
+        if (rd32(view + 1272)) {
+            if (last == 0 || fr > last + 2) start = fr;               // the flag was clear (or not seen) last frame: a new cut
+            last = fr;
+            if (fr != start) wr32(view + 1272, 0);
+        } else last = 0;
+    }
+    static const bool kLog = getenv("ASURA_VIEWLOG") != nullptr;
+    if (!kLog || !rd32(view + 1272)) return;
+    static std::mutex m; static std::map<uint32_t, int> said; std::lock_guard<std::mutex> g(m);
+    if (said[lr]++ < 3 || said[lr] % 300 == 0)
+        fprintf(stderr, "[viewcut] f=%llu view %08X built with camera cut %08X by lr %08X (%d times)\n", (unsigned long long)gpu_frame_number(), view, rd32(view + 1272), lr, said[lr]);
+}
+// ASURA_VIEWLOG: the local player's view setup (sub_825B3748, r3 the ULocalPlayer): its controller's camera-cut bit (+888, 0x00040000)
+// whenever it changes, with the property's name.
+std::string ue_field_at(uint32_t obj, int offset, uint32_t mask);           // uescript.cpp
+PPC_FUNC_IMPL(__imp__sub_825B3748);
+PPC_FUNC(sub_825B3748) {
+    static const bool kLog = getenv("ASURA_VIEWLOG") != nullptr;
+    const uint32_t lp = ctx.r3.u32;
+    if (kLog) {
+        const uint32_t pc = rd32(lp + 64);
+        extern uint32_t g_cutController; g_cutController = pc;
+        static uint32_t last = 2; const uint32_t cut = pc ? (rd32(pc + 888) >> 18) & 1 : 0;
+        if (cut != last) { last = cut; fprintf(stderr, "[viewcut] f=%llu controller %08X %s = %u (word %08X)\n", (unsigned long long)gpu_frame_number(), pc, ue_field_at(pc, 888, 0x00040000).c_str(), cut, pc ? rd32(pc + 888) : 0); }
+    }
+    __imp__sub_825B3748(ctx, base);
+}
+// ASURA_DIRLOG=+<from>,<count> (frames after ASURA_SHOTAFTERFILE's file): each director track update (sub_824F0760: r3 the track, f1 the
+// position, r5 its instance), with the track's owners and the camera-target switches (PlayerController +1160's virtual) it makes.
+std::string ue_obj_name(uint32_t obj);                                      // uescript.cpp
+std::string ue_class_name(uint32_t obj);
+PPC_FUNC_IMPL(__imp__sub_824F0760);
+PPC_FUNC(sub_824F0760) {
+    static long long from = -1, count = 0;
+    if (from < 0) { from = 1ll << 40; if (const char* e = getenv("ASURA_DIRLOG")) sscanf(e + (e[0] == '+'), "%lld,%lld", &from, &count); }
+    extern std::atomic<int64_t> g_shotFileFrame;
+    const long long f = (long long)gpu_frame_number() - g_shotFileFrame.load();
+    const bool log = g_shotFileFrame.load() >= 0 && f >= from && f < from + count;
+    const uint32_t track = ctx.r3.u32, inst = ctx.r5.u32; const double pos = ctx.f1.f64;
+    const uint32_t old = log ? rd32(inst + 60) : 0;
+    __imp__sub_824F0760(ctx, base);
+    if (!log) return;
+    const uint32_t grp = rd32(inst + 40), seq = grp ? rd32(grp + 40) : 0;
+    std::string owners;
+    for (uint32_t o = track, n = 0; o && n < 5; o = rd32(o + 40), n++) owners += (n ? " < " : "") + ue_obj_name(o);
+    std::string cuts;
+    extern uint32_t g_cutController; const uint32_t pc = g_cutController;
+    if (pc) { char b[160]; snprintf(b, sizeof b, " controller %08X word %08X driver %08X", pc, rd32(pc + 888), rd32(pc + 920)); cuts = b; }
+    fprintf(stderr, "[dirlog] +%lld track %08X (%s) inst %08X action %08X %s pos %.3f old target %08X -> %08X (%s)%s\n", f, track, owners.c_str(), inst, seq, seq ? ue_obj_name(seq).c_str() : "-", pos, old,
+            rd32(inst + 60), rd32(inst + 60) ? ue_obj_name(rd32(inst + 60)).c_str() : "-", cuts.c_str());
+}
+uint32_t g_cutController = 0;
+// ASURA_OCCSTAT=1: the answers of the occlusion test below. An object can be visible without the test being sure of it (its "definite" output,
+// r7): it is drawn, but its component's LastRenderTime (+464) is not stamped, and a particle system not stamped for about a second stops.
+// Counts per 60 frames, by why the answer was unsure: the query was not ready, or the view ignores its queries (+3912: 08000000).
+// ASURA_OCCWATCH=<text>: every answer for components whose particle template's name holds the text.
+static const bool kOccStat = getenv("ASURA_OCCSTAT") != nullptr || getenv("ASURA_OCCWATCH") != nullptr;
+static thread_local int t_occGot = -1;                                      // the last query read inside the test: 1 answered, 0 not ready, -1 none read
+static thread_local uint32_t t_occQ = 0;
+static void occ_stat(uint32_t bounds, uint32_t view, uint32_t out, uint32_t occluded) {
+    static std::atomic<uint32_t> n[6]; static std::atomic<uint64_t> said{0};
+    const uint64_t f = gpu_frame_number();
+    const bool sure = rd32(out) != 0; const uint32_t vf = rd32(view + 3912);
+    n[0]++;
+    if (occluded) n[1]++; else if (sure) n[2]++; else if (vf & 0x08000000u) n[3]++; else if (t_occGot == 0) n[4]++; else n[5]++;
+    if (f >= said + 60) {
+        said = f;
+        uint32_t c[6]; for (int i = 0; i < 6; i++) c[i] = n[i].exchange(0);
+        fprintf(stderr, "[occstat] f=%llu tests %u: occluded %u, visible for sure %u, unsure %u (view ignores queries) + %u (query not ready) + %u (other)\n", (unsigned long long)f, c[0], c[1], c[2], c[3], c[4], c[5]);
+    }
+    static const char* kW = getenv("ASURA_OCCWATCH");
+    if (!kW) return;
+    const uint32_t info = rd32(bounds), comp = rd32(info + 8);
+    static std::mutex m; static std::map<uint32_t, int> is;
+    { std::lock_guard<std::mutex> g(m);
+      auto it = is.find(comp);
+      if (it == is.end()) it = is.emplace(comp, ue_component_template(comp).find(kW) != std::string::npos).first;
+      if (!it->second) return; }
+    fprintf(stderr, "[occwatch] f=%llu %08X view %08X occluded %u sure %d query read %d (%08X) view flags %08X info flags %08X stamp %.3f now %.3f\n", (unsigned long long)f, comp, view, occluded, sure, t_occGot, t_occQ, vf,
+            rd32(info + 68), rdf(comp + 464), rdf(info + 204));
+}
 // sub_82748850(viewState, bounds, view, ..., out) after the frustum test: nonzero culls the object (UE3's occlusion check).
 PPC_FUNC_IMPL(__imp__sub_82748850);
 PPC_FUNC(sub_82748850) {
-    const uint32_t prim = t_distPrim, st = ctx.r3.u32, bounds = ctx.r4.u32;
+    const uint32_t prim = t_distPrim, st = ctx.r3.u32, bounds = ctx.r4.u32, view = ctx.r5.u32, out = ctx.r7.u32;
     const double f1 = ctx.f1.f64;
+    t_occGot = -1;
+    view_watch(view);
     __imp__sub_82748850(ctx, base);
-    if (prim) fprintf(stderr, "[dist]   prim=%08X occlusion test -> %u (state %08X, bounds %g,%g,%g / %g,%g,%g r=%g, f1=%g)\n", prim, ctx.r3.u32, st,
+    if (kOccStat) occ_stat(bounds, view, out, ctx.r3.u32);
+    {   // ASURA_VIEWLOG=+<from>,<count> (frames after ASURA_SHOTAFTERFILE's file): each view once a frame: its family's time (+0 -> +44), its view
+        // state, the time the state last rendered (+560), the flags (+3912)
+        static long long from = -1, count = 0;
+        if (from < 0) { from = 1ll << 40; if (const char* e = getenv("ASURA_VIEWLOG")) sscanf(e + (e[0] == '+'), "%lld,%lld", &from, &count); }
+        extern std::atomic<int64_t> g_shotFileFrame;
+        const long long f = (long long)gpu_frame_number() - g_shotFileFrame.load();
+        if (g_shotFileFrame.load() >= 0 && f >= from && f < from + count) {
+            static std::mutex m; static std::set<std::pair<long long, uint32_t>> seen;
+            std::lock_guard<std::mutex> g(m);
+            if (seen.insert({f, view}).second) {
+                const uint32_t fam = rd32(view);
+                fprintf(stderr, "[viewlog] +%lld view %08X family %08X time %.4f (+40 %.4f, +48 %.4f) state %08X last %.4f flags %08X camera cut %08X origin (%.0f,%.0f,%.0f)\n", f, view, fam, rdf(fam + 44), rdf(fam + 40), rdf(fam + 48), st,
+                        rdf(st + 560), rd32(view + 3912), rd32(view + 1272), rdf(view + 880), rdf(view + 884), rdf(view + 888));
+            }
+        }
+    }
+    if (prim) fprintf(stderr, "[dist]   prim=%08X occlusion test -> %u sure %u read %d view flags %08X history %u/%u (state %08X, bounds %g,%g,%g / %g,%g,%g r=%g, f1=%g)\n", prim, ctx.r3.u32, rd32(out), t_occGot, rd32(view + 3912), rd32(st + 832 + 4), rd32(st + 832 + 8), st,
                       rdf(bounds), rdf(bounds + 4), rdf(bounds + 8), rdf(bounds + 12), rdf(bounds + 16), rdf(bounds + 20), rdf(bounds + 24), f1);
 }
 // D3D query GetData (sub_8299FAF8): out = sum over the query's sample blocks of (end ZPass A+B at +16/+20) - (begin at +48/+52),
@@ -150,7 +345,28 @@ PPC_FUNC(sub_82748850) {
 PPC_FUNC_IMPL(__imp__sub_8299FAF8);
 PPC_FUNC(sub_8299FAF8) {
     const uint32_t q = ctx.r3.u32, out = ctx.r4.u32;
+    t_occQ = q;
+    // An occlusion query that was issued: "visible" at once. Its answer is always that (gpu_zpd_answer), but the function first waits for the
+    // GPU to pass the query's fence, and says "not ready" until then. With the GPU a frame or two behind, the game then left the object out
+    // for a frame: the glow in episode 9's lightning tubes (f9_29086, frame 29,024: 8 of its draws missing, 7 new query boxes).
+    // ASURA_QUERYFENCE=1: as the game does it.
+    static const bool kFence = getenv("ASURA_QUERYFENCE") != nullptr || getenv("ASURA_OCCLUSION") != nullptr;
+    if (!kFence && rd32(q + 4) == 9 && (g_base[q + 20] & 0x40)) {
+        static std::atomic<uint32_t> early{0}, calls{0};
+        calls++;
+        const uint32_t dev = rd32(q), fence = rd32(q + 24);
+        if (fence && rd32(dev + 11036) - fence < rd32(dev + 11036) - rd32(rd32(dev + 11024))) early++;   // the GPU has not reached it
+        static std::atomic<uint64_t> said{0};
+        const uint64_t f = gpu_frame_number();
+        if (f >= said + 1800) { said = f; fprintf(stderr, "[query] f=%llu %u occlusion results read, %u before the GPU got there\n", (unsigned long long)f, calls.exchange(0), early.exchange(0)); }
+        wr32(out, 1000u * std::max(1u, rd32(q + 148)));
+        g_base[q + 20] = (uint8_t)(0x80 | (g_base[q + 20] & 0x7F));                // answered, as the function marks it
+        ctx.r3.u64 = 0;
+        t_occGot = 1;
+        return;
+    }
     __imp__sub_8299FAF8(ctx, base);
+    t_occGot = ctx.r3.u32 == 0;
     if (t_distPrim && rd32(q + 4) == 9) {
         const uint32_t n = rd32(q + 148);
         std::string s;
@@ -166,8 +382,10 @@ PPC_FUNC(sub_8299FAF8) {
 // While the dump is on: which objects pass (reach sub_82740AB8), and what the frustum test sub_822C3450 returns for them.
 PPC_FUNC_IMPL(__imp__sub_82740AB8);
 PPC_FUNC(sub_82740AB8) {
-    if (t_distPrim) fprintf(stderr, "[dist]   prim=%08X passes\n", t_distPrim);
+    const uint32_t comp = t_distPrim ? rd32(rd32(t_distPrim) + 8) : 0, sure = ctx.r8.u32;
+    const float before = comp ? rdf(comp + 464) : 0;
     __imp__sub_82740AB8(ctx, base);
+    if (t_distPrim) fprintf(stderr, "[dist]   prim=%08X passes, sure %u, LastRenderTime %.3f -> %.3f\n", t_distPrim, sure, before, rdf(comp + 464));
 }
 PPC_FUNC_IMPL(__imp__sub_822C3450);
 PPC_FUNC(sub_822C3450) {
@@ -416,10 +634,15 @@ PPC_FUNC(sub_824BA210) {                                                    // A
     }
 }
 // The judge, for xam.cpp's QTE answers: null unless it still looks like one (its vtable), since the actor goes away between levels.
+bool ue_readable(uint32_t a, uint32_t n);                                  // uescript.cpp
 uint32_t qte_judge() {
-    const uint32_t j = g_qteJudge.load();
-    if (!j || IsBadReadPtr(g_base + j, 0x200) || rd32(j) != 0x8219BBC8u) return 0;
-    return j;
+    // Forgotten once it is gone (execCheckMissInput sets it again). Asking IsBadReadPtr on every input poll faulted twice a frame from the
+    // unloading of its level to the next QTE, and each fault wrote a crash report to the log.
+    uint32_t j = g_qteJudge.load();
+    if (!j) return 0;
+    if (ue_readable(j, 0x200) && rd32(j) == 0x8219BBC8u) return j;
+    g_qteJudge.compare_exchange_strong(j, 0);
+    return 0;
 }
 // Called by the renderer when the on-screen QTE prompts change: dumps the judge object (ASURA_QTELOG), to find where it keeps the
 // expected input and its result.
@@ -618,4 +841,68 @@ PPC_FUNC(sub_824EC130) {
     }
     matinee_hold_cut(ctx);
     __imp__sub_824EC130(ctx, base);
+}
+
+// ---- volumes: music, voices, everything else (asura.ini volmusic / volvoice / volsfx, the launcher's sliders) ----
+// UE3 sorts every sound into a sound class and keeps two maps of them in the AudioDevice: SoundClasses (+244, FName -> USoundClass, its own
+// Volume at +60) and the volumes to play with (+424: 48-byte entries, FName then Volume at +8), which sub_82409560 (ParseSoundClasses) fills
+// in from the classes, parents' volumes multiplied down to their children. It runs at start, at every sound mode change and whenever the game
+// sets a class's volume. Scaling the result after each run leaves the game's own volume handling as it is.
+// ASURA_VOLLOG=1 lists every class with its volume and which slider it follows.
+std::string ue_name(uint32_t idx, uint32_t number);
+int settings_volume(int kind);
+static int volume_kind(std::string n) {
+    for (char& c : n) c = (char)tolower((unsigned char)c);
+    auto has = [&](const char* s) { return n.find(s) != std::string::npos; };
+    return has("music") || has("bgm") ? 0 : has("voice") || has("dialog") || has("speech") || n == "vo" || n.rfind("vo_", 0) == 0 ? 1 : 2;
+}
+PPC_FUNC_IMPL(__imp__sub_82409560);
+PPC_FUNC(sub_82409560) {
+    const uint32_t dev = ctx.r3.u32;
+    __imp__sub_82409560(ctx, base);
+    static const int vol[3] = { settings_volume(0), settings_volume(1), settings_volume(2) };
+    static const bool kLog = getenv("ASURA_VOLLOG") != nullptr;
+    if (vol[0] == 100 && vol[1] == 100 && vol[2] == 100 && !kLog) return;
+    const uint32_t data = rd32(dev + 424), n = rd32(dev + 428);
+    if (!data || n > 256) return;
+    static int said = 0;
+    if (kLog && said < 3) fprintf(stderr, "[volume] %u sound classes; music %d%%, voices %d%%, the rest %d%%\n", n, vol[0], vol[1], vol[2]);
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t e = data + i * 48;
+        const std::string name = ue_name(rd32(e), rd32(e + 4));
+        const int k = volume_kind(name);
+        PPCRegister v; v.u32 = rd32(e + 8);
+        const float was = v.f32;
+        if (!(was >= 0.0f && was < 100.0f)) continue;
+        v.f32 = was * (float)vol[k] / 100.0f;
+        wr32(e + 8, v.u32);
+        if (kLog && said < 3) fprintf(stderr, "[volume]   %-28s %.3f -> %.3f (%s)\n", name.c_str(), was, v.f32, k == 0 ? "music" : k == 1 ? "voices" : "the rest");
+    }
+    said++;
+}
+
+// ---- the texture streaming pool ----
+// UE3 keeps its streamed textures in one block of physical memory, reserved here at start (FTexturePool, the size in r4): 160 MB, what the console could spare. Full, it kept swapping textures' detail levels
+// in and out: columns in episode 9 changing every 5 frames (f9_27856), the ground in episode 13 sharpening late (f9_45735), and the copies behind
+// it all. The host has the whole 512 MB of physical addresses for what the console also needed for code and heap, and no play session got past
+// 241 MB, so the pool is 352 MB here. ASURA_TEXPOOL=<MB> asks for another size (0: the game's); ASURA_TEXPOOLLOG=1 reports the pool, the streaming manager's limits and the physical memory left.
+uint32_t phys_used_pages();
+PPC_FUNC_IMPL(__imp__sub_828CCE78);
+PPC_FUNC(sub_828CCE78) {
+    const uint32_t asked = ctx.r4.u32, self = ctx.r3.u32;
+    static const int kMb = getenv("ASURA_TEXPOOL") ? atoi(getenv("ASURA_TEXPOOL")) : 352;
+    if (kMb > 0) ctx.r4.u64 = (uint32_t)kMb << 20;
+    const uint32_t size = ctx.r4.u32, before = phys_used_pages();
+    __imp__sub_828CCE78(ctx, base);
+    fprintf(stderr, "[texpool] the game asked for %.1f MB, given %.1f MB (pool at %08X); physical memory used %.1f MB before, %.1f MB after\n", asked / 1048576.0, size / 1048576.0,
+            rd32(self + 8), before / 256.0, phys_used_pages() / 256.0);
+}
+PPC_FUNC_IMPL(__imp__sub_82429708);
+PPC_FUNC(sub_82429708) {
+    const uint32_t m = ctx.r3.u32;
+    __imp__sub_82429708(ctx, base);
+    auto f = [](uint32_t a) { PPCRegister v; v.u32 = rd32(a); return v.f32; };
+    fprintf(stderr, "[texpool] streaming: pool %d, margin %.1f MB, hysteresis %.1f MB, drop mips %.1f MB, stop increasing %.1f MB, stop streaming %.1f MB, evict %.1f MB, fudge %.2f +%.2f -%.2f\n",
+            (int)rd32(m + 536), (int)rd32(m + 420) / 1048576.0, (int)rd32(m + 424) / 1048576.0, (int)rd32(m + 428) / 1048576.0, (int)rd32(m + 432) / 1048576.0, (int)rd32(m + 436) / 1048576.0,
+            (int)rd32(m + 464) / 1048576.0, f(m + 452), f(m + 456), f(m + 460));
 }

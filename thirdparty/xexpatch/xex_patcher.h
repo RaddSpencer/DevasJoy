@@ -33,5 +33,6 @@ struct XexPatcher
     };
 
     static Result apply(const uint8_t* xexBytes, size_t xexBytesSize, const uint8_t* patchBytes, size_t patchBytesSize, std::vector<uint8_t> &outBytes, bool skipData);
+    static Result unpack(const uint8_t* xexBytes, size_t xexBytesSize, std::vector<uint8_t> &outBytes);   // Deva's Joy addition
     static Result apply(const std::filesystem::path &baseXexPath, const std::filesystem::path &patchXexPath, const std::filesystem::path &newXexPath);
 };

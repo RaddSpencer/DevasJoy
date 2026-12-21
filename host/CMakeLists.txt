@@ -53,14 +53,15 @@ set_source_files_properties(launcher.rc PROPERTIES OBJECT_DEPENDS ${CMAKE_CURREN
 target_link_libraries(asura_launcher PRIVATE user32 gdi32 shell32 comctl32 ole32 windowscodecs msimg32)
 
 # Setup (setup.h): finds and verifies the player's game files. Its own small program, so it builds and runs without the recompiled code.
-# It applies the title update with XenonRecomp's XEX patcher (thirdparty/xexpatch, MIT) and libmspack's LZX decoder.
+# It unpacks the game's program with XenonRecomp's XEX code (thirdparty/xexpatch, MIT) and makes the updated one from it (tudelta.h).
+set_source_files_properties(setup.rc PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tudelta.lzms)
 set(XEXPATCH_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/xexpatch)
 set_source_files_properties(${XEXPATCH_DIR}/aes.c PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "/TC;/O2;/w")
 set_source_files_properties(${XEXPATCH_DIR}/xex_patcher.cpp ${XEXPATCH_DIR}/memory_mapped_file.cpp PROPERTIES COMPILE_DEFINITIONS "NOMINMAX;_CRT_SECURE_NO_WARNINGS" COMPILE_OPTIONS "/O2;/w")
-add_executable(asura_setup WIN32 setup.cpp version.rc ${XEXPATCH_DIR}/xex_patcher.cpp ${XEXPATCH_DIR}/memory_mapped_file.cpp ${XEXPATCH_DIR}/aes.c ${MSPACK_SRC})
+add_executable(asura_setup WIN32 setup.cpp setup.rc version.rc ${XEXPATCH_DIR}/xex_patcher.cpp ${XEXPATCH_DIR}/memory_mapped_file.cpp ${XEXPATCH_DIR}/aes.c ${MSPACK_SRC})
 target_include_directories(asura_setup PRIVATE ${XEXPATCH_DIR} ${MSPACK_DIR})
 set_source_files_properties(setup.cpp PROPERTIES COMPILE_DEFINITIONS "NOMINMAX;_CRT_SECURE_NO_WARNINGS;UNICODE;_UNICODE" COMPILE_OPTIONS "/O2")
-target_link_libraries(asura_setup PRIVATE user32 gdi32 ole32 shell32 bcrypt comdlg32 comctl32 uuid)
+target_link_libraries(asura_setup PRIVATE user32 gdi32 ole32 shell32 bcrypt comdlg32 comctl32 uuid cabinet)
 target_link_options(asura_setup PRIVATE /ENTRY:wmainCRTStartup)
 # version.rc: which program, for its file description and name (1 asura, 2 launcher, 3 setup)
 set_property(TARGET asura APPEND PROPERTY COMPILE_DEFINITIONS $<$<COMPILE_LANGUAGE:RC>:ASURA_FILE_KIND=1>)

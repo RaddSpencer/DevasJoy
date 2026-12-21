@@ -42,6 +42,7 @@ static bool readable(uint32_t a, uint32_t n) {
     }
     return true;
 }
+bool ue_readable(uint32_t a, uint32_t n) { return readable(a, n); }         // for hooks.cpp
 // Scans of one committed region. The game frees memory on other threads meanwhile, and the host's vectored crash handler would
 // end the process on a fault before any __except, so the region is copied with ReadProcessMemory (which just fails) in chunks.
 static uint32_t g_noneAt[256], g_noneHdr[256], g_noneN = 0;
@@ -422,6 +423,21 @@ void story_set(bool invincible, bool qteskip) {
     if (!getenv("ASURA_QTESKIP")) g_qteSkip = qteskip;
 }
 
+static std::atomic<int> g_burstStart{0};
+void story_set_burst(int percent) { g_burstStart = percent < 0 ? 0 : percent > 100 ? 100 : percent; }
+static int story_burst_start() {
+    static const int kEnv = [] { const char* e = getenv("ASURA_BURSTSTART"); const int v = e ? atoi(e) : -1; return v > 100 ? 100 : v; }();
+    return kEnv >= 0 ? kEnv : g_burstStart.load();
+}
+// What the Burst start changed last: put back when a free-choice menu opens (episode 10's hot springs), where the gauge fills with the
+// drinks and a BURST ends the scene: started nearly full, the BURST prompt came up over the menu after the first one (f9_2787).
+static uint32_t g_burstAddr = 0, g_burstWas = 0, g_burstSet = 0;
+static void burst_start_undo() {
+    if (!g_burstAddr || !readable(g_burstAddr, 4)) return;
+    if (rd32(g_burstAddr) == g_burstSet) { wr32(g_burstAddr, g_burstWas); fprintf(stderr, "[story] f=%llu a choice menu: the Burst gauge starts as the game set it\n", (unsigned long long)gpu_frame_number()); }
+    g_burstAddr = 0;
+}
+
 // ASURA_INVINCIBLE=1 (Story Mode): the player takes no damage. The player is BCPawn_Player_asr (and the other BCPawn_Player
 // classes); UE3's Pawn.Health (+0x2D8) and HealthMax (+0x2DC) are looked up by name. At every script event the player gets (Tick
 // each frame, and the damage notifications) its Health is put back to HealthMax, and its Controller's bGodMode is set, which
@@ -436,7 +452,8 @@ static void player_health(uint32_t self, const char* when) {
     // ASURA_BURSTSTART=<percent> (testing, and the start of Story Mode's "Burst start" item): each new player pawn (every gameplay
     // segment spawns one) starts with the Burst gauge at least that full. Raised during the pawn's first 2 s, since the segment's
     // script may set the gauge itself just after the spawn.
-    static const int kBurstStart = [] { const char* e = getenv("ASURA_BURSTSTART"); const int v = e ? atoi(e) : 0; return v < 0 ? 0 : v > 100 ? 100 : v; }();
+    // The launcher's "Burst gauge at start" (asura.ini burststart) sets the same; the variable wins.
+    const int kBurstStart = story_burst_start();
     if (!inv && !kLog && !fill && !kBurstStart) return;
     const uint32_t cls = rd32(self + kClassOff);
     static std::map<uint32_t, bool> isPlayer;
@@ -456,6 +473,8 @@ static void player_health(uint32_t self, const char* when) {
             if (mx > 0 && cur < want) {
                 uint32_t w; if (isInt) w = (uint32_t)(int32_t)want; else memcpy(&w, &want, 4);
                 wr32(self + vOff, w);
+                if (g_burstAddr != self + vOff) { g_burstAddr = self + vOff; g_burstWas = rv; }
+                g_burstSet = w;
                 static uint32_t said = 0;
                 if (said != self) { said = self; fprintf(stderr, "[story] f=%llu %s: Burst gauge set to %d%% (%.0f of %.0f)\n", (unsigned long long)fr, ue_obj_name(self).c_str(), kBurstStart, want, mx); }
             }
@@ -579,6 +598,14 @@ bool map_is_ep22() { static thread_local std::string last; static thread_local b
 // A QTE Story Mode leaves to the player (below) was updated in the last 0.5 s: xam.cpp then presses no combat prompt for it
 static std::atomic<uint64_t> g_manualMs{0};
 bool story_manual_recent() { const uint64_t t = g_manualMs.load(); return t && GetTickCount64() - t < 500; }
+// Whether its button pictures may show (xenos.cpp): for a "Shut ... Up" prompt only until it is answered. The medallion and flash the
+// game draws on success are the same pictures as any prompt's, and showed for 0.3 s after the press (episode 9, f9_47197).
+static std::atomic<uint64_t> g_shutMs{0}, g_shutDone{0};
+bool story_manual_prompt() {
+    const uint64_t now = GetTickCount64(), s = g_shutMs.load();
+    if (s && now - s < 500) return now - s < 100 && now - g_shutDone.load() > 3000;
+    return story_manual_recent();
+}
 // Episode 22's X/B choice that Story Mode answers (below) was updated in the last 0.3 s: the renderer hides its prompt
 static std::atomic<uint64_t> g_choiceMs{0};
 bool story_choice_active() { const uint64_t t = g_choiceMs.load(); return t && GetTickCount64() - t < 300; }
@@ -586,6 +613,7 @@ bool story_choice_recent1s() { const uint64_t t = g_choiceMs.load(); return t &&
 bool story_choice_recent() { const uint64_t t = g_choiceMs.load(); return t && GetTickCount64() - t < 3000; }   // xma.cpp: the chime's mute
 static bool qte_skip(uint32_t self, uint32_t lr) {
     if (lr == 0x82981250u && readable(self, 0x120)) button_enum_dump(self);
+    if (lr == 0x82981250u && g_burstAddr && !map_is_ep22() && ue_obj_name(self).rfind("BCSeqAct_ButtonDivergence", 0) == 0) burst_start_undo();
     if (lr != 0x82981250u || !story_qteskip() || !readable(self, 0x120)) return false;   // any action run by this native update (subclasses too)
     // Succeed only after about the time a player takes, so cinematics that expect the input window don't run ahead and then hold
     // (the B mash at ~12,776 in episode 1). +0xDC: the time limit in seconds when the QTE has one (0 otherwise; a no-input QTE
@@ -611,8 +639,10 @@ static bool qte_skip(uint32_t self, uint32_t lr) {
             if (!said.count(self) || f - said[self] > 300) fprintf(stderr, "[qteskip] f=%llu %08X %s: left to the player (no Success output: %s)\n", (unsigned long long)f, self, ue_obj_name(self).c_str(), outs.c_str());
             said[self] = f;
             // Except episode 22's X/B prompt (BCSeqAct_ButtonDivergence, outputs Shot / Assult): Story Mode mashes X and B
-            // alternately (the user's call, 2026-11-22) from 0.3 s after the choice opens while it stays open
-            if (ue_obj_name(self).rfind("BCSeqAct_ButtonDivergence", 0) == 0 && outs.find("Shot") != std::string::npos && outs.find("Assult") != std::string::npos) {
+            // alternately (the user's call, 2026-11-22) from 0.3 s after the choice opens while it stays open. Episode 22 only:
+            // episode 10's hot springs menu is the same class with the same outputs, and pressing X and B for it looped it for good
+            // (Splash, Drink, Splash...: the user's run, logs\play_20261212_161607 from f=5446)
+            if (map_is_ep22() && ue_obj_name(self).rfind("BCSeqAct_ButtonDivergence", 0) == 0 && outs.find("Shot") != std::string::npos && outs.find("Assult") != std::string::npos) {
                 struct Choice { uint64_t first = 0, seen = 0, pressed = 0; uint16_t button = 0; };
                 static std::map<uint32_t, Choice> choices;
                 static bool nextB = false;
@@ -673,7 +703,11 @@ static bool qte_skip(uint32_t self, uint32_t lr) {
                 static std::map<uint32_t, uint64_t> said;
                 const uint64_t f = gpu_frame_number();
                 if (!said.count(self) || f - said[self] > 300) fprintf(stderr, "[qteskip] f=%llu %08X %s: left to the player (no time limit, buttons hidden)\n", (unsigned long long)f, self, ue_obj_name(self).c_str());
-                said[self] = f; g_manualMs = GetTickCount64();
+                const uint64_t now = GetTickCount64();
+                uint32_t input_last_pad();
+                if (now - g_shutMs.load() > 1000) g_shutDone = 0;           // a new prompt
+                else if (input_last_pad() & 0xF000) g_shutDone = now;       // a face button: answered
+                said[self] = f; g_manualMs = now; g_shutMs = now;
                 return false;
             }
         }
@@ -1112,7 +1146,98 @@ static int quiet_field(uint32_t cls, const char* name, uint32_t* mask = nullptr)
     if (mask) *mask = it->second.second;
     return it->second.first;
 }
+// ASURA_PSCWATCH=+<frames>,<count> (debug, after ASURA_SHOTAFTERFILE's or ASURA_SHOTFILES' file opens): finds every ParticleSystemComponent at the
+// first frame, then logs each one whose flags change, whose emitters come or go, or that starts or stops being drawn (LastRenderTime), with its
+// template, its actor, its bounds and, for each emitter, the first words of the instance.
+static void psc_watch(uint64_t frame, uint64_t fileFrame) {
+    static const char* kPw = getenv("ASURA_PSCWATCH");
+    if (!kPw || fileFrame == ~0ull) return;
+    static long long start = -1, count = 0;
+    if (start < 0) { sscanf(kPw + (kPw[0] == '+'), "%lld,%lld", &start, &count); if (start < 0) start = 0; }
+    if (frame < fileFrame + start || frame >= fileFrame + start + count) return;
+    static const char* kFlags[] = { "bIsActive", "bWasCompleted", "bWasDeactivated", "bSuppressSpawning", "bHasBeenActivated", "HiddenGame", "bAttached", "bAutoActivate", "bUpdateOnDedicatedServer", "bResetOnDetach", "bSkipUpdateDynamicDataDuringTick" };
+    const int nf = (int)(sizeof kFlags / sizeof kFlags[0]);
+    struct P { uint32_t obj, cls; uint32_t flags = 0, emit = 0, lrt = 0; int idle = 99; bool first = true; };
+    static std::vector<P> ps;
+    static bool scanned = false;
+    auto word = [](uint32_t o, uint32_t cls, const char* n) { const int f = quiet_field(cls, n); return f >= 0 ? rd32(o + f) : 0u; };
+    auto flt = [](uint32_t w) { float f; memcpy(&f, &w, 4); return f; };
+    if (!scanned) {
+        scanned = true;
+        std::unordered_map<uint32_t, bool> isPsc;
+        each_region([&](uint64_t off, uint64_t size) {
+            if (off >= 0xA0000000ull) return true;
+            for (uint64_t c = 0; c + 0x40 <= size; c += 0x10000) {
+                const size_t n = (size_t)std::min<uint64_t>(0x10000 + 16, size - c);
+                if (!copy_chunk(off + c, n)) continue;
+                const uint8_t* p = g_chunk.data();
+                for (size_t o = 0; o + 0x38 <= n && o < 0x10000; o += 4) {
+                    const uint32_t vt = be32(p + o), k = be32(p + o + 0x34);
+                    if (vt < 0x82000000u || vt >= 0x84000000u || k < 0x10000 || (k & 3)) continue;
+                    auto it = isPsc.find(k);
+                    if (it == isPsc.end()) it = isPsc.emplace(k, readable(k, 0x48) && ue_class_name(k) == "Class" && ue_obj_name(k).find("ParticleSystemComponent") != std::string::npos).first;
+                    if (!it->second) continue;
+                    P w{}; w.obj = (uint32_t)(off + c + o); w.cls = k;
+                    if (ue_obj_name(w.obj).rfind("Default__", 0) != 0) ps.push_back(w);
+                }
+            }
+            return true;
+        });
+        fprintf(stderr, "[pscwatch] f=%llu watching %zu particle components\n", (unsigned long long)frame, ps.size());
+        if (!ps.empty()) {
+            const uint32_t c = ps[0].cls;
+            fprintf(stderr, "[pscwatch] vtable %08X; fields: LastRenderTime +%d, SecondsBeforeInactive +%d, AccumTickTime +%d, Template +%d, bIsActive +%d, Bounds +%d, LocalToWorld +%d\n", rd32(ps[0].obj),
+                    quiet_field(c, "LastRenderTime"), quiet_field(c, "SecondsBeforeInactive"), quiet_field(c, "AccumTickTime"), quiet_field(c, "Template"), quiet_field(c, "bIsActive"), quiet_field(c, "Bounds"), quiet_field(c, "LocalToWorld"));
+        }
+    }
+    for (auto& w : ps) {
+        if (!readable(w.obj, 0x200) || rd32(w.obj + 0x34) != w.cls) continue;
+        uint32_t fl = 0;
+        for (int i = 0; i < nf; i++) { uint32_t m = 0; const int f = quiet_field(w.cls, kFlags[i], &m); if (f >= 0 && (rd32(w.obj + f) & m)) fl |= 1u << i; }
+        const int eo = quiet_field(w.cls, "EmitterInstances");
+        const uint32_t ed = eo >= 0 ? rd32(w.obj + eo) : 0, en = eo >= 0 ? std::min(rd32(w.obj + eo + 4), 32u) : 0;
+        uint32_t em = 0;
+        for (uint32_t i = 0; i < en && readable(ed, en * 4); i++) if (rd32(ed + i * 4)) em |= 1u << i;
+        const uint32_t lrt = word(w.obj, w.cls, "LastRenderTime");
+        const bool was = w.idle < 3;
+        if (lrt != w.lrt) w.idle = 0; else if (w.idle < 99) w.idle++;
+        if (w.first) w.idle = 99;
+        const bool now = w.idle < 3;
+        if (w.first ? (fl & 1) != 0 : fl != w.flags || em != w.emit || now != was) {
+            std::string f;
+            for (int i = 0; i < nf; i++) if (fl & (1u << i)) f += std::string(" ") + kFlags[i];
+            const uint32_t owner = word(w.obj, w.cls, "Owner"), tmpl = word(w.obj, w.cls, "Template");
+            const int bo = quiet_field(w.cls, "Bounds");
+            float b[7] = {}; for (int i = 0; i < 7 && bo >= 0; i++) b[i] = flt(rd32(w.obj + bo + i * 4));
+            fprintf(stderr, "[pscwatch] f=%llu %08X %s of %s: %s emitters %08X->%08X (%u) flags%s | bounds (%.0f,%.0f,%.0f) ext (%.0f,%.0f,%.0f) r %.0f lrt %.3f\n", (unsigned long long)frame, w.obj,
+                    readable(tmpl, 0x40) ? ue_obj_name(tmpl).c_str() : "-", readable(owner, 0x40) ? ue_obj_name(owner).c_str() : "-", now ? (was ? "drawn" : "STARTS being drawn") : (was ? "STOPS being drawn" : "not drawn"),
+                    w.emit, em, en, f.c_str(), b[0], b[1], b[2], b[3], b[4], b[5], b[6], flt(lrt));
+            if (!w.first || now) for (uint32_t i = 0; i < en; i++) {
+                const uint32_t e = readable(ed, en * 4) ? rd32(ed + i * 4) : 0;
+                if (!readable(e, 256)) continue;
+                std::string h;
+                for (int k = 0; k < 64; k++) { char t[12]; snprintf(t, sizeof t, " %08X", rd32(e + k * 4)); h += t; }
+                fprintf(stderr, "[pscwatch]   emitter %u %08X:%s\n", i, e, h.c_str());
+            }
+        }
+        w.flags = fl; w.emit = em; w.lrt = lrt; w.first = false;
+    }
+}
+std::string ue_component_template(uint32_t comp) {                          // for hooks.cpp (ASURA_OCCWATCH): a particle component's template name
+    if (!readable(comp, 0x200) || ue_class_name(comp).find("ParticleSystemComponent") == std::string::npos) return "";
+    const int f = quiet_field(rd32(comp + kClassOff), "Template");
+    const uint32_t t = f >= 0 ? rd32(comp + f) : 0;
+    return readable(t, 0x40) ? ue_obj_name(t) : "";
+}
+std::string ue_field_at(uint32_t obj, int offset, uint32_t mask) {          // the property of obj's class at that offset (and bool mask), "class.name"
+    if (!readable(obj, 0x40)) return "?";
+    for (uint32_t c = rd32(obj + kClassOff), depth = 0; c && readable(c, 0x48) && depth < 16; c = rd32(c + 0x40), depth++)
+        for (uint32_t f = rd32(c + 0x44), n = 0; f && readable(f, 0x68) && n < 4000; f = rd32(f + 0x3C), n++)
+            if ((int)rd32(f + 0x54) == offset && (!mask || rd32(f + 0x64) == mask)) return ue_obj_name(c) + "." + ue_obj_name(f);
+    return ue_class_name(obj) + ".?";
+}
 void ue_actor_watch(uint64_t frame, uint64_t fileFrame) {
+    psc_watch(frame, fileFrame);
     static const char* kAw = getenv("ASURA_ACTORWATCH");
     if (!kAw || fileFrame == ~0ull) return;
     static long long start = -1, count = 0;

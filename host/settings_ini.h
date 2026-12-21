@@ -2,6 +2,7 @@
 // write the same keys. Header-only, so asura_launcher.exe builds without the recompiled game code.
 // Keys (see save() for the comments written into the file):
 //   resscale, outres, fps, pulldown, vsync, gamma, aa, msaa, texfilter, buttons, showfps, skipintro, invincible, qteskip  (as in options.cpp)
+//   volmusic, volvoice, volsfx, burststart: set in the launcher only
 //   language = auto | english | japanese | french | german | italian | spanish
 //     The language the console reports to the game (XGetLanguage, ExGetXConfigSetting 3/9). The World release holds all six: English and
 //     Japanese with their own voices, French / German / Italian / Spanish as text and subtitles over the English voices. A language whose
@@ -19,6 +20,7 @@ namespace asura_ini {
 
 struct Settings {
     int resscale = 0, vsync = 0, gamma = 100, showfps = 0, fps = 30, pulldown = 0, invincible = 0, qteskip = 0, aa = 0, msaa = 0, texfilter = 0, buttons = 0, outres = 0, skipintro = 0;
+    int volmusic = 100, volvoice = 100, volsfx = 100, burststart = 0;
     std::string language = "auto";
 };
 
@@ -79,6 +81,10 @@ inline void load(const std::string& root, Settings& s) {
         else if (sscanf(line, " pulldown = %d", &v) == 1) s.pulldown = v ? 1 : 0;
         else if (sscanf(line, " invincible = %d", &v) == 1) s.invincible = v ? 1 : 0;
         else if (sscanf(line, " qteskip = %d", &v) == 1) s.qteskip = v ? 1 : 0;
+        else if (sscanf(line, " burststart = %d", &v) == 1) s.burststart = std::clamp(v, 0, 99);
+        else if (sscanf(line, " volmusic = %d", &v) == 1) s.volmusic = std::clamp(v, 0, 100);
+        else if (sscanf(line, " volvoice = %d", &v) == 1) s.volvoice = std::clamp(v, 0, 100);
+        else if (sscanf(line, " volsfx = %d", &v) == 1) s.volsfx = std::clamp(v, 0, 100);
         else if (sscanf(line, " aa = %d", &v) == 1) s.aa = std::clamp(v, 0, 2);
         else if (sscanf(line, " msaa = %d", &v) == 1) s.msaa = v >= 8 ? 8 : v >= 4 ? 4 : v >= 2 ? 2 : 0;
         else if (sscanf(line, " texfilter = %d", &v) == 1) s.texfilter = std::clamp(v, 0, 6);
@@ -114,6 +120,10 @@ inline bool save(const std::string& root, const Settings& s) {
     fprintf(f, "; Story Mode: invincible = 1, the player takes no damage; qteskip = 1, QTEs succeed by themselves (BURST stays with the player)\n");
     fprintf(f, "invincible = %d\n", s.invincible);
     fprintf(f, "qteskip = %d\n", s.qteskip);
+    fprintf(f, "; burststart: 0-99 percent, how full the Burst gauge is when a gameplay section begins (0 = as the game has it; applies at the next start)\n");
+    fprintf(f, "burststart = %d\n", s.burststart);
+    fprintf(f, "; volmusic, volvoice, volsfx: volume of the music, the voices, and everything else, 0-100 percent of the game's own (applies at the next start)\n");
+    fprintf(f, "volmusic = %d\nvolvoice = %d\nvolsfx = %d\n", s.volmusic, s.volvoice, s.volsfx);
     fprintf(f, "; aa: anti-aliasing, 0 = off, 1 = FXAA, 2 = FXAA high\n");
     fprintf(f, "aa = %d\n", s.aa);
     fprintf(f, "; msaa: multisample anti-aliasing of 3D edges, 0 = off, 2, 4 or 8 samples (applies after a restart)\n");

@@ -284,6 +284,7 @@ static void MmGetPhysicalAddress_(PPCContext& ctx, uint8_t*) {
 }
 static void MmMapIoSpace_(PPCContext& ctx, uint8_t*) { LOG("[mem] MmMapIoSpace %08X+%X\n", ctx.r3.u32, ctx.r4.u32); }   // r3 unchanged
 static void MmQueryAddressProtect_(PPCContext& ctx, uint8_t*) { ctx.r3.u64 = PAGE_READWRITE; }
+uint32_t phys_used_pages() { std::lock_guard<std::mutex> g(g_physLock); uint32_t n = 0; for (auto& kv : g_physSizes) n += kv.second >> 12; return n; }
 static void MmQueryStatistics_(PPCContext& ctx, uint8_t*) {
     uint32_t p = ctx.r3.u32;
     if (!p) { ctx.r3.u64 = STATUS_INVALID_PARAMETER; return; }

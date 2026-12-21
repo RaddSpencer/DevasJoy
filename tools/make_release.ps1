@@ -17,7 +17,9 @@
 # usage: powershell -ExecutionPolicy Bypass -File tools\make_release.ps1 [-Version 0.1.0-beta.1] [-AllowDirty] [-NoBuild] [-Out <folder>]
 #   It refuses to build from uncommitted changes to tracked files (the package must match a commit) unless -AllowDirty (the commit is then
 #   marked "-dirty"). -NoBuild packages host\build as it is, without the version stamp.
-param([string]$Version = "0.1.0-beta.1", [switch]$AllowDirty, [switch]$NoBuild, [string]$Out = "")
+#   -SignThumbprint <SHA-1 of a code-signing certificate in the user's certificate store>: signs the three programs (Authenticode, SHA-256,
+#   timestamped by -TimestampUrl). A signature is what antivirus programs and SmartScreen trust most. Without it the package is unsigned, as before.
+param([string]$Version = "0.1.0-beta.1", [switch]$AllowDirty, [switch]$NoBuild, [string]$Out = "", [string]$SignThumbprint = "", [string]$TimestampUrl = "http://timestamp.digicert.com")
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $name = "AsurasWrathRecomp-$Version"
@@ -101,9 +103,9 @@ Setup
 1. Run asura_setup.exe (or asura.exe, which opens setup the first time).
 2. Give it your files: drop them on its window, use Browse..., or type the paths.
      - Asura's Wrath disc image (.iso)        required
-     - Title update 1 (TU_11K620N_...)         required
      - Episode Pack: Part IV                   strongly recommended (episodes 19-22, the real ending)
      - Episode 11.5, Episode 15.5, Lost Episode 1, Lost Episode 2   optional
+   Title update 1 is not needed: setup makes the updated program from the disc image.
    Each file is checked against the known SHA-256: green is good, red is missing or a different version.
    OK unpacks them into this folder.
 3. Start asura_launcher.exe: choose the language and settings, then Play. (asura.exe starts the game
@@ -192,6 +194,18 @@ start "" "%~dp0asura.exe" --log
 "@ | Set-Content -Encoding ascii "$Out\asura_debug.cmd"
 
 # the zip to hand out: everything above, inside a folder of the same name; no game data, logs or caches from a test install
+if ($SignThumbprint) {
+    $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue | Sort-Object FullName | Select-Object -Last 1
+    if (-not $signtool) { throw "signtool.exe not found (Windows SDK)" }
+    $mine = 'asura.exe', 'asura_launcher.exe', 'asura_setup.exe' | ForEach-Object { "$Out\$_" }
+    & $signtool.FullName sign /sha1 $SignThumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 /d "Deva's Joy" /du "https://github.com/RaddSpencer/DevasJoy" $mine
+    if ($LASTEXITCODE -ne 0) { throw "signing failed" }
+    & $signtool.FullName verify /pa $mine
+    if ($LASTEXITCODE -ne 0) { throw "the signatures do not verify" }
+}
+# Each program's own hash, so that a tester whose antivirus objects can check the file is the published one
+Get-ChildItem $Out -File | Where-Object { $_.Extension -in '.exe', '.dll' } | Sort-Object Name |
+    ForEach-Object { "$((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower())  $($_.Name)" } | Set-Content -Encoding ascii "$Out\SHA256SUMS.txt"
 $zip = Join-Path (Split-Path -Parent $Out) "$name.zip"
 if (Test-Path $zip) { Remove-Item -Force $zip }
 $stage = Join-Path ([IO.Path]::GetTempPath()) "asura_release_$([guid]::NewGuid().ToString('N'))"
@@ -208,6 +222,7 @@ $size = (Get-ChildItem $Out -Recurse -File | Where-Object { $_.FullName -notmatc
 "Folder: $Out ($([math]::Round($size / 1MB)) MB)"
 "Zip:    $zip ($([math]::Round((Get-Item $zip).Length / 1MB)) MB)"
 "SHA-256 $sha"
+if (-not $SignThumbprint) { "Not signed: some antivirus engines give new unsigned programs a generic verdict (-SignThumbprint signs them)" }
 
 # Antivirus check before publishing (beta 3 drew 8 of 58 VirusTotal engines, generic machine-learning verdicts, as unsigned programs with no
 # version information): every program must carry its version information, and Microsoft Defender scans the folder and the zip. Then upload
@@ -215,13 +230,15 @@ $size = (Get-ChildItem $Out -Recurse -File | Where-Object { $_.FullName -notmatc
 # engine is behind ALYac, Emsisoft, GData, VIPRE and Arcabit: https://www.bitdefender.com/consumer/support/answer/29358/).
 foreach ($e in 'asura.exe', 'asura_launcher.exe', 'asura_setup.exe') {
     $vi = (Get-Item "$Out\$e").VersionInfo
-    if ($vi.ProductVersion -ne $Version -or -not $vi.FileDescription) { throw "$e has no version information for $Version (version.rc)" }
+    if (-not $NoBuild -and ($vi.ProductVersion -ne $Version -or -not $vi.FileDescription)) { throw "$e has no version information for $Version (version.rc)" }
 }
 $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
 if (Test-Path $mp) {
     foreach ($target in $Out, $zip) {
         $r = & $mp -Scan -ScanType 3 -File $target -DisableRemediation 2>&1 | Out-String
-        if ($LASTEXITCODE -eq 2) { throw "Microsoft Defender flagged ${target}:`n$r" }
-        "Defender: $target clean"
+        # exit code 2 is both "threat found" and "could not scan" (Defender is off when another antivirus program is installed)
+        if ($LASTEXITCODE -eq 0) { "Defender: $target clean" }
+        elseif ($r -match 'Failed with hr|disabled') { Write-Warning "NOT SCANNED by Defender (it is off on this PC): scan $target with another program before publishing" }
+        else { throw "Microsoft Defender flagged ${target}:`n$r" }
     }
 } else { "Defender's MpCmdRun.exe not found: scan the zip yourself before publishing" }

@@ -50,6 +50,7 @@ int gpu_render_scale();                           // xenos.cpp
 std::string gpu_fps_text();                       // xenos.cpp
 void video_finish();                              // video.cpp
 void story_set(bool invincible, bool qteskip);    // uescript.cpp
+void story_set_burst(int percent);                // uescript.cpp
 bool story_invincible();
 bool story_qteskip();
 
@@ -228,6 +229,15 @@ int settings_button_set() {                                                 // r
     return g_saved.buttons;
 }
 
+// Volumes in percent (asura.ini; the launcher's sliders), read by hooks.cpp: 0 music, 1 voices, 2 everything else.
+// ASURA_VOLUMES=<music>,<voice>,<effects> by hand wins.
+int settings_volume(int kind) {
+    static int env[3] = { 100, 100, 100 };
+    static const bool kEnv = [] { const char* e = getenv("ASURA_VOLUMES"); if (e) sscanf(e, "%d,%d,%d", &env[0], &env[1], &env[2]); return e != nullptr; }();
+    if (kEnv) return std::clamp(env[kind], 0, 100);
+    return kind == 0 ? g_saved.volmusic : kind == 1 ? g_saved.volvoice : g_saved.volsfx;
+}
+
 bool options_open() { return g_open.load(); }
 bool options_capturing() { return g_capture.load(); }
 
@@ -248,6 +258,7 @@ void options_frame() {
         g_saved.buttons = settings_button_set();
         g_cur.aa = g_saved.aa; g_cur.texfilter = g_saved.texfilter; g_cur.buttons = g_saved.buttons;
         gpu_set_aa(g_saved.aa); gpu_set_texfilter(g_saved.texfilter);
+        story_set_burst(g_saved.burststart);
         story_set(g_saved.invincible, g_saved.qteskip);                     // ASURA_INVINCIBLE / ASURA_QTESKIP set by hand win (story_set leaves them)
         g_cur.invincible = g_saved.invincible = story_invincible() ? 1 : 0;   // shown as the values in use
         g_cur.qteskip = g_saved.qteskip = story_qteskip() ? 1 : 0;
