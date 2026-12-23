@@ -313,6 +313,11 @@ static LRESULT CALLBACK wnd_proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_CLOSE) { fprintf(stderr, "[gfx] window closed, exiting\n"); fflush(stderr); void video_finish(); video_finish(); TerminateProcess(GetCurrentProcess(), 0); }
     kbm_note_message(h, m, w, l);
     if (m == WM_SIZE) g_sizeChanged = true;
+    if (m == WM_DPICHANGED) {                                               // moved to a display with other scaling: take the size Windows suggests
+        const RECT* r = (const RECT*)l;
+        if (g_modeWanted.load() == kWindowed) SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
     if (m == WM_MOUSEWHEEL) { kbm_note_wheel((short)HIWORD(w)); return 0; }
     if (m == WM_KEYDOWN && w == VK_F12 && !(l & (1 << 30))) g_screenshotWanted = true;
     // F9 (only with --log and BCR2_SHOTDIR set): save the last few seconds if BCR2_SHOTRING is set, else about the next 3 seconds, to catch something seen during play.
@@ -340,14 +345,16 @@ static DWORD WINAPI window_thread(LPVOID ev) {
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
     // BCR2_OUTRES=<height>: the size of the picture on screen (1080 is 1920x1080). The game still renders at its own internal scale and is resampled to this.
-    int ow = 1280, oh = 720;
+    // Sizes are real pixels (app.manifest), so the default window grows with the display's scaling to stay a usable size on a 4K screen.
+    const int dpi = (int)GetDpiForSystem();
+    int ow = MulDiv(1280, dpi, 96), oh = MulDiv(720, dpi, 96);
     if (const char* e = getenv("ASURA_OUTRES")) { int h = atoi(e); if (h >= 360 && h <= 4320) { oh = h; ow = (h * 16 + 4) / 9; } }
     RECT work{}; SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     if (ow > (work.right - work.left) - 40 || oh > (work.bottom - work.top) - 80) {   // a window bigger than the screen would be useless: fit it
         const float k = std::min(((work.right - work.left) - 40) / (float)ow, ((work.bottom - work.top) - 80) / (float)oh);
         ow = (int)(ow * k); oh = (int)(oh * k);
     }
-    RECT rc{ 0, 0, ow, oh }; AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
+    RECT rc{ 0, 0, ow, oh }; AdjustWindowRectExForDpi(&rc, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
     static const bool kMinimized = getenv("ASURA_MINIMIZED") != nullptr;    // test runs: start minimized, without taking focus
     g_hwnd = CreateWindowW(L"asurawin", L"Asura's Wrath (recomp)", WS_OVERLAPPEDWINDOW | (kMinimized ? 0 : WS_VISIBLE), CW_USEDEFAULT, CW_USEDEFAULT,
                            rc.right - rc.left, rc.bottom - rc.top, nullptr, nullptr, wc.hInstance, nullptr);

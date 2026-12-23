@@ -13,7 +13,7 @@ set_source_files_properties(${MSPACK_SRC} PROPERTIES LANGUAGE CXX COMPILE_OPTION
 set(RLACH_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/recompachievements)
 file(GLOB RLACH_SRC CONFIGURE_DEPENDS ${RLACH_DIR}/src/*.c ${RLACH_DIR}/cjson/*.c ${RLACH_DIR}/rcheevos/src/runtime/*.c ${RLACH_DIR}/rcheevos/src/util/*.c)
 set_source_files_properties(${RLACH_SRC} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "/TC;/O2;/w;/I${RLACH_DIR}/include;/I${RLACH_DIR}/cjson;/I${RLACH_DIR}/rcheevos/include;/I${RLACH_DIR}/rcheevos/src;/I${RLACH_DIR}/rcheevos/src/runtime;/I${RLACH_DIR}/rcheevos/src/util" COMPILE_DEFINITIONS "_CRT_SECURE_NO_WARNINGS;RC_DISABLE_LUA")
-add_executable(asura ${HOST_SRC} ${PPC_SRC} ${MSPACK_SRC} ${RLACH_SRC} version.rc)
+add_executable(asura ${HOST_SRC} ${PPC_SRC} ${MSPACK_SRC} ${RLACH_SRC} version.rc app.manifest)
 target_include_directories(asura PRIVATE
     ${MSPACK_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/recompachievements/include
