@@ -444,7 +444,45 @@ static void burst_start_undo() {
 // UE3's damage code checks (Pawn.InGodMode) before taking any health off.
 // ASURA_HEALTHLOG=1 logs the player's Health whenever it changes (with or without invincibility).
 static std::atomic<uint64_t> g_mantraFillFrom{0}, g_mantraFillUntil{0};  // Story Mode: fill the Burst gauge in these frames (qte_skip, Mantra gauge QTEs)
+// Fights that go on until the Burst gauge reaches a level (a Kismet BCSeqEvent_ModifyMantraGauge; the enemies come back until then), by
+// the playable-mode parameter each one starts with. The game sends that event only when the gauge's whole-number value changes, so a
+// fight entered with the gauge already full never got it and never ended (episode 16's corridor, player report 2026-12-23). When
+// one of these starts, a full gauge is put one point below full: the next hit fills it and the event comes as usual. The gauge
+// events in the other maps' scripts end no fight: voices, camera moves, the BURST guide, one extra character (episode 13, at 80%).
+static std::atomic<bool> g_gaugeFightStart{false};
+std::string current_map();
+static void gauge_fight_note(uint32_t action, uint32_t cls) {
+    static const struct { const char* map; const char* param; } kFights[] = {
+        { "BC-S030", "PDE02_P_Asr11_Param01" }, { "BC-S080", "PDE05_P_Asr12_Param" },
+        { "BC-S180", "180_PDE06_P_Asr21_Param01" }, { "BC-S180", "180_PDE07_P_Asr21_Param01" } };
+    const int off = ue_field_offset(cls, "PDEParam_Playable");
+    const uint32_t param = off >= 0 && readable(action + off, 4) ? rd32(action + off) : 0;
+    if (!param || !readable(param, 0x40)) return;
+    const std::string name = ue_obj_name(param), map = current_map();
+    for (auto& k : kFights) if (map == k.map && name == k.param) {
+        g_gaugeFightStart = true;
+        fprintf(stderr, "[story] f=%llu %s: a fight that waits for the Burst gauge starts\n", (unsigned long long)gpu_frame_number(), name.c_str());
+    }
+}
+static void gauge_fight_start(uint32_t self) {
+    const uint32_t cls = rd32(self + kClassOff);
+    if (ue_obj_name(cls).rfind("BCPawn_Player", 0) != 0) return;
+    const int vOff = ue_field_offset(cls, "MantraGaugeVal"), xOff = ue_field_offset(cls, "MantraGaugeValMax");
+    if (vOff < 0 || xOff < 0 || !readable(self + vOff, 4) || !readable(self + xOff, 4)) return;
+    g_gaugeFightStart = false;
+    const uint32_t rv = rd32(self + vOff), rx = rd32(self + xOff);
+    const bool isInt = rx < 0x10000u;                                       // as in player_health
+    float cur, mx; if (isInt) { cur = (float)(int32_t)rv; mx = (float)(int32_t)rx; } else { memcpy(&cur, &rv, 4); memcpy(&mx, &rx, 4); }
+    const bool full = mx > 1 && cur > mx - 1;
+    if (full) {
+        const float want = mx - 1; uint32_t w; if (isInt) w = (uint32_t)(int32_t)want; else memcpy(&w, &want, 4);
+        wr32(self + vOff, w);
+    }
+    fprintf(stderr, "[story] f=%llu %s: Burst gauge %.1f of %.0f at the start%s\n", (unsigned long long)gpu_frame_number(), ue_obj_name(self).c_str(), cur, mx,
+            full ? ", put one below full so the fight can end" : "");
+}
 static void player_health(uint32_t self, const char* when) {
+    if (g_gaugeFightStart.load(std::memory_order_relaxed) && readable(self, 0x40)) gauge_fight_start(self);
     static const bool kLog = env_on("ASURA_HEALTHLOG");
     const bool inv = story_invincible();
     static const bool kAutopilot = env_on("ASURA_AUTOPILOT");               // testing (xam.cpp): keep the Burst (Mantra) gauge full, so fights end in a BURST
@@ -956,10 +994,11 @@ PPC_FUNC(sub_82260F60) {
         }
     }
     // The Scaleform movie Story Mode looks after, by class (cached per class object, so this costs a lookup per event, not a name)
-    static std::map<uint32_t, int> kinds;                                   // 2 BCGFxUI_Advertise, 0 anything else
+    static std::map<uint32_t, int> kinds;                                   // 2 BCGFxUI_Advertise, 3 BCGFxUI_TitleMenu, 4 BCSeqAct_ChangePDEModePlayable, 0 anything else
     const uint32_t tCls = readable(tSelf, 0x40) ? rd32(tSelf + kClassOff) : 0;
     auto kit = kinds.find(tCls);
-    if (kit == kinds.end()) { const std::string n = ue_obj_name(tCls); kit = kinds.emplace(tCls, n == "BCGFxUI_Advertise" ? 2 : n == "BCGFxUI_TitleMenu" ? 3 : 0).first; }
+    if (kit == kinds.end()) { const std::string n = ue_obj_name(tCls); kit = kinds.emplace(tCls, n == "BCGFxUI_Advertise" ? 2 : n == "BCGFxUI_TitleMenu" ? 3 : n == "BCSeqAct_ChangePDEModePlayable" ? 4 : 0).first; }
+    if (kit->second == 4 && ue_obj_name(ctx.r4.u32) == "Activated") gauge_fight_note(tSelf, tCls);
     if (kit->second == 3) {                                                 // the title menu (QUIT GAME, xenos.cpp): ticking, and done loading?
         extern std::atomic<uint64_t> g_titleMenuTick; extern std::atomic<bool> g_titleMenuReady;
         g_titleMenuTick = gpu_frame_number();

@@ -181,6 +181,7 @@ Settings are saved to `asura.ini` in the game folder. Saves go to `saves\`.
 | A file stays red in setup | It's a different dump or version. Check its SHA-256 against [the table above](#the-game-files-you-need). |
 | "This folder's path is too long" | Move the whole folder somewhere with a shorter path, e.g. `C:\Games\AsurasWrath`. |
 | "Can't start its graphics" | The GPU or driver lacks Direct3D 11. Update the graphics driver. |
+| "Lost the graphics card" | The GPU or its driver stopped. Set Internal Resolution to 1x and MSAA to Off, and update the graphics driver. |
 | No response to the controller | Only XInput controllers work directly. For other controllers, use Steam Input or a similar tool. |
 | Controller chords switch away from the game | Deva's Joy blocks Alt+Tab, Escape and Windows-key presses that tools like Steam's controller layouts send while it's in front. If another tool still interferes, close it. |
 
@@ -236,7 +237,7 @@ bash tools/patch_e0_alias.sh
 host\build.cmd
 
 # 6. Optional: a release package in release\ (refuses uncommitted changes; see the script header)
-powershell -ExecutionPolicy Bypass -File tools\make_release.ps1 -Version 0.1.0-beta.4
+powershell -ExecutionPolicy Bypass -File tools\make_release.ps1 -Version 0.1.0-beta.5
 ```
 
 During development `host\build\asura.exe` finds the game data in the repository folder (it looks for `game\disc` next to or above the exe).

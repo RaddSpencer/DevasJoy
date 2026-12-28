@@ -22,7 +22,7 @@
 #include "shaderpack.h"
 #include "inputguard.h"
 #include "version.h"
-void report_problem(const char* kind, const std::string& title, const std::string& details, void (*extra)(FILE*, void*) = nullptr, void* arg = nullptr);   // main.cpp
+void report_problem(const char* kind, const std::string& title, const std::string& details, void (*extra)(FILE*, void*) = nullptr, void* arg = nullptr, int exitCode = 3);   // main.cpp
 #include "shaderindex.h"
 #include "paths.h"
 #include "kbm.h"
@@ -617,6 +617,33 @@ static UINT pulldown_interval() {
 // Laptop drivers (NVIDIA Optimus, AMD switchable graphics) run an exe on the discrete GPU when it exports these.
 extern "C" { __declspec(dllexport) DWORD NvOptimusEnablement = 1; __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1; }
 
+static uint32_t msaa_samples();
+static std::string g_adapterName = "unknown", g_adapterDriver = "unknown";
+// The graphics card stopped (a driver crash, reset or update, or work it couldn't finish in time): every later call fails, and the game went
+// on behind a black screen (player report, Intel HD 4600, 2026-12-27). It can't be carried on from here, since every texture is gone, so
+// say so and stop. RecompLauncher shows recomplauncher.json's text for exit code 7 instead of the message box.
+static void check_device(HRESULT hr) {
+    static const long long kTest = getenv("ASURA_TESTDEVICELOST") ? atoll(getenv("ASURA_TESTDEVICELOST")) : -1;   // =<frame>: act as if it happened then
+    const bool test = kTest >= 0 && (long long)g_frame >= kTest;
+    if (!FAILED(hr) && !test) return;
+    const HRESULT why = test ? DXGI_ERROR_DEVICE_HUNG : g_dev->GetDeviceRemovedReason();
+    if (why == S_OK) return;                                                // a failed Present with the device still there
+    const char* text = why == DXGI_ERROR_DEVICE_HUNG ? "it stopped responding" : why == DXGI_ERROR_DEVICE_RESET ? "it was reset"
+                     : why == DXGI_ERROR_DEVICE_REMOVED ? "it was removed, or its driver was updated" : why == DXGI_ERROR_DRIVER_INTERNAL_ERROR ? "an error in its driver"
+                     : why == E_OUTOFMEMORY ? "it ran out of memory" : "unknown reason";
+    std::string d = S("The graphics card stopped working for the game: %s (%08lX, frame %llu).\n\n", text, (unsigned long)why, (unsigned long long)g_frame);
+    if (g_resScale > 1 || msaa_samples() > 1) d += "Try Internal Resolution 1x (720p) with MSAA off, and update the graphics driver.";
+    else d += "Update the graphics driver, and close other programs that use the graphics card.";
+    d += S("\n\n%s, driver %s, drawing at %dx%d, MSAA %s", g_adapterName.c_str(), g_adapterDriver.c_str(), 1280 * g_resScale, 720 * g_resScale,
+           msaa_samples() > 1 ? S("%ux", msaa_samples()).c_str() : "off");
+    report_problem("gpu", "Asura's Wrath lost the graphics card.", d, nullptr, nullptr, 7);
+}
+// The threads to use for work on all cores. ASURA_CORES=<n> (testing): as on a CPU with that many.
+static unsigned cpu_threads() {
+    static const unsigned n = [] { const char* e = getenv("ASURA_CORES"); const int v = e ? atoi(e) : 0; return v > 0 ? (unsigned)v : std::max(1u, std::thread::hardware_concurrency()); }();
+    return n;
+}
+
 static bool device_init() {
     if (g_trace == 0) if (const char* t = getenv("ASURA_GPUTRACE")) g_trace = atoi(t);
     HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -643,7 +670,12 @@ static bool device_init() {
                 char name[128]; WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, name, sizeof name, nullptr, nullptr);
                 const bool sw = (ad.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
                 fprintf(stderr, "[gfx] adapter %u: %s, %llu MB video memory%s%s\n", i, name, (unsigned long long)(ad.DedicatedVideoMemory >> 20), sw ? " (software)" : "", i == pick ? " <- used" : "");
-                if (i == pick && !sw) adapter = a;
+                if (i == pick && !sw) {
+                    adapter = a; g_adapterName = name;
+                    LARGE_INTEGER v{};
+                    if (SUCCEEDED(a->CheckInterfaceSupport(__uuidof(IDXGIDevice), &v)))
+                        g_adapterDriver = S("%u.%u.%u.%u", HIWORD(v.HighPart), LOWORD(v.HighPart), HIWORD(v.LowPart), LOWORD(v.LowPart));
+                }
             }
         }
     }
@@ -781,6 +813,11 @@ static bool device_init() {
         "  uint d=(a<<16)|(b<<8)|g; return (d>=0x800000u)?(float)(d+1u)*5.9604644775390625e-8:(float)d/16777215.0; }\n";
     if (auto b = compile_cached(S("#define RS %d\n", g_resScale) + c2d, "main", "ps_5_0")) g_dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g_psColorToDepth);
     fprintf(stderr, "[gfx] D3D11 ready, feature level %X, noOverwriteSrv=%d\n", (unsigned)got, (int)g_noOverwriteSrv);
+    {   // what a player's report needs and the log didn't say
+        DEVMODEW dm{}; dm.dmSize = sizeof(dm); EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm);
+        fprintf(stderr, "[gfx] driver %s, drawing at %dx%d, MSAA %u, %d fps, display %lux%lu %lu Hz\n", g_adapterDriver.c_str(), 1280 * g_resScale, 720 * g_resScale,
+                msaa_samples() > 1 ? msaa_samples() : 0, settings_target_fps(), dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
+    }
     return true;
 }
 
@@ -864,10 +901,11 @@ static std::string to_level0(const std::string& src) {
     }
     return out;
 }
+static unsigned compile_workers() { return std::max(1u, std::min(6u, cpu_threads() / 3)); }
 static void queue_compile(XShader* sh, std::string src, bool isVs, std::string fallback = {}) {
     static std::once_flag once;
     std::call_once(once, [] {
-        const unsigned n = std::max(1u, std::min(6u, std::thread::hardware_concurrency() / 3));
+        const unsigned n = compile_workers();
         for (unsigned i = 0; i < n; i++) std::thread(compile_worker).detach();
         fprintf(stderr, "[gfx] %u background shader compile threads\n", n);
     });
@@ -2264,9 +2302,10 @@ static void shader_precompile() {
         nManifest++;
     }
     const int total = g_compilePending.load();
-    {   // the game waits for these, so more threads help: the background workers (6) plus helpers that stop when the queue is empty
-        const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
-        const unsigned helpers = total > 64 && cores > 7 ? cores - 7 : 0;
+    {   // the game waits for these, so more threads help: the background workers plus helpers that stop when the queue is empty, one short
+        // of the CPU's threads in all. (It was cores - 7, right only with 6 workers: a 4-thread CPU compiled on one thread for 55 minutes.)
+        const unsigned busy = compile_workers() + 1;
+        const unsigned helpers = total > 64 && cpu_threads() > busy ? cpu_threads() - busy : 0;
         for (unsigned i = 0; i < helpers; i++) std::thread([] {
             t_queueThread = true;
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -7203,9 +7242,13 @@ static void do_swap(uint32_t front) {
                 }
                 memcpy(pDp, g_dp, sizeof pDp);
             }
-            if (ms > 20.0 && g_frame > 300) {
+            // Late: half a frame over the target rate, plus some room (30 ms at 60 fps, as [hitch]). It was any frame over 20 ms, which
+            // is every ordinary frame at 30 fps, and most at 60 fps on a 144 Hz display (20.8 ms): such a log outgrew the 2 MB RecompLauncher
+            // sends, and its start (version, settings, hardware) was lost. 2,000 lines are about 700 KB. Everything with --log, as before.
+            const double kSpikeMs = g_logging ? 20.0 : std::max(30.0, 1.5 * 1000.0 / std::max(settings_target_fps(), 1));
+            if (ms > kSpikeMs && g_frame > 300) {
                 static int nSpike = 0;
-                if (nSpike++ < 20000)
+                if (nSpike++ < (g_logging ? 20000 : 2000))
                     fprintf(stderr, "[spike] frame=%llu ms=%.1f draw=%.1f tex=%.1f res=%.1f pres=%.1f ring=%.1f reg=%.1f intr=%.1f compiles=%llu uploads=%llu upKB=%llu worst=%.1f vs=%08llX num=%u surf=%08X wcb=%.1f wvb=%.1f wib=%.1f wcall=%.1f wrt=%.1f prep=%.1f hold=%.1f track=%.1f\n",
                             (unsigned long long)g_frame, ms, g_tDraw >= pD ? g_tDraw - pD : g_tDraw, g_tTex >= pT ? g_tTex - pT : g_tTex,
                             g_tResolve >= pR ? g_tResolve - pR : g_tResolve, g_tPresent >= pP ? g_tPresent - pP : g_tPresent,
@@ -7283,6 +7326,7 @@ static void do_swap(uint32_t front) {
         }
     }
     if (FAILED(hr)) logf_once("present", "Present failed: %08lX", hr);
+    check_device(hr);
     // Flip model unbinds the back buffer; keep our view tracking honest.
     invalidate_binds();
     g_frame++;

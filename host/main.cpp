@@ -149,7 +149,7 @@ static void UnresolvedIndirect(PPCContext& ctx, uint8_t*) {
     report_problem("crash", "Asura's Wrath stopped: the game called code the recompilation doesn't have.", d);
 }
 
-void report_problem(const char* kind, const std::string& title, const std::string& details, void (*extra)(FILE*, void*), void* arg) {
+void report_problem(const char* kind, const std::string& title, const std::string& details, void (*extra)(FILE*, void*), void* arg, int exitCode) {
     static std::atomic<bool> once{ false };
     if (once.exchange(true)) { Sleep(INFINITE); }                                // another thread is already reporting
     fprintf(stderr, "\n*** %s: %s\n", title.c_str(), details.c_str()); fflush(stderr);
@@ -170,7 +170,7 @@ void report_problem(const char* kind, const std::string& title, const std::strin
                  : std::string("The report could not be saved.");
     HWND owner = nullptr;
     if (!launcher) MessageBoxA(owner, msg.c_str(), ASURA_TITLE, MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
-    TerminateProcess(GetCurrentProcess(), 3);
+    TerminateProcess(GetCurrentProcess(), exitCode);
 }
 
 static std::vector<char> read_file(const std::string& p) {
@@ -397,7 +397,7 @@ int main(int argc, char** argv) {
         else fprintf(stderr, "[version] Asura's Wrath recomp %s\n", ASURA_VERSION_LINE);
         setvbuf(stderr, nullptr, _IOFBF, 1 << 20);
         CreateThread(nullptr, 0, [](LPVOID) -> DWORD { for (;;) { Sleep(500); fflush(stderr); } }, nullptr, 0, nullptr);
-    }
+    } else fprintf(stderr, "[version] Asura's Wrath recomp %s\n", ASURA_VERSION_LINE);   // RecompLauncher keeps stderr as the player's log
     timeBeginPeriod(1);
     {   // opt out of Windows 11 power throttling: the game's threads are timed in milliseconds (bcr2 notes)
         struct { ULONG version, control, state; } pt{ 1, 0x1 | 0x4, 0 };

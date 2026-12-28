@@ -695,7 +695,8 @@
   ],
   "exit_codes": {
     "4": "The game's files aren't set up. Set it up again on the game's page with your disc image.",
-    "6": "The game couldn't read one of its files. Set it up again on the game's page with your disc image."
+    "6": "The game couldn't read one of its files. Set it up again on the game's page with your disc image.",
+    "7": "The graphics card stopped working. Set Resolution to 720p and Anti-aliasing (MSAA) to Off, and update your graphics driver."
   },
   "system": {
     "windows": {
